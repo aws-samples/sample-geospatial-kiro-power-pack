@@ -21,6 +21,7 @@ import pytest
 
 from geo_common.errors import ErrorCategory, UpstreamError
 
+import geo_foundation_models.clay_embeddings as clay_module
 from geo_foundation_models.clay_embeddings import (
     CLAY_V15_DIMENSION,
     CLAY_V15_MODEL_NAME,
@@ -264,3 +265,142 @@ def test_read_error_raises_upstream_error(tmp_path):
         )
     assert "NETWORK_CONNECTION" in str(exc.value)
     assert exc.value.detail["path"].endswith("data_0.parquet")
+
+
+# --- security review 17-F2 / 17-F4 / 17-F5: bounded, wrapped reads ----------
+
+_LAKEWOOD_CHIP = (-105.095, 39.705, -105.085, 39.715)
+_FAR_CHIP = (-110.0, 42.0, -109.97, 42.02)
+_AGG_9X = "aggregated/geohash_l2=9x/year=2024/month=06"
+
+
+def _lookup_lakewood(root: Path, limit: int = 50):
+    return lookup_embeddings(
+        bbox=LAKEWOOD_BBOX,
+        product="aggregated",
+        start="2024-06",
+        end="2024-06",
+        limit=limit,
+        reader=_reader(root),
+    )
+
+
+def test_file_over_row_cap_raises_before_decoding(tmp_path, monkeypatch):
+    _write_partition(
+        tmp_path,
+        _AGG_9X,
+        [_chip("c%d" % i, "S2B", _LAKEWOOD_CHIP) for i in range(3)],
+    )
+    monkeypatch.setattr(clay_module, "MAX_PARQUET_ROWS", 2)
+    with pytest.raises(UpstreamError) as exc:
+        _lookup_lakewood(tmp_path)
+    assert "3 rows" in str(exc.value)
+    assert exc.value.detail["max_rows"] == 2
+
+
+def test_file_over_size_cap_raises_before_opening(tmp_path, monkeypatch):
+    _write_partition(tmp_path, _AGG_9X, [_chip("lakewood", "S2B", _LAKEWOOD_CHIP)])
+    monkeypatch.setattr(clay_module, "MAX_PARQUET_FILE_BYTES", 100)
+
+    opened: List[str] = []
+    local = pafs.LocalFileSystem()
+
+    class _Recording:
+        def get_file_info(self, path):
+            return local.get_file_info(path)
+
+        def open_input_file(self, path):
+            opened.append(path)
+            return local.open_input_file(path)
+
+    with pytest.raises(UpstreamError) as exc:
+        lookup_embeddings(
+            bbox=LAKEWOOD_BBOX,
+            product="aggregated",
+            start="2024-06",
+            end="2024-06",
+            reader=_reader(tmp_path, filesystem=_Recording()),
+        )
+    assert "over the reader's limit of 100 bytes" in str(exc.value)
+    assert exc.value.detail["max_bytes"] == 100
+    assert opened == []
+
+
+def test_embedding_of_wrong_length_raises(tmp_path):
+    chip = _chip("short", "S2B", _LAKEWOOD_CHIP)
+    chip["embedding"] = [0.5, 0.5, 0.5]
+    _write_partition(tmp_path, _AGG_9X, [chip])
+    with pytest.raises(UpstreamError) as exc:
+        _lookup_lakewood(tmp_path)
+    assert "length 3" in str(exc.value)
+    assert exc.value.detail["length"] == 3
+
+
+def test_oversized_embeddings_refused_from_footer_counts(tmp_path):
+    # One row whose embedding is twice as long: the row group's footer value
+    # count exceeds 1024 per row, so the embedding column is never decoded.
+    chip = _chip("long", "S2B", _LAKEWOOD_CHIP)
+    chip["embedding"] = [0.5] * (2 * CLAY_V15_DIMENSION)
+    _write_partition(tmp_path, _AGG_9X, [chip])
+    with pytest.raises(UpstreamError) as exc:
+        _lookup_lakewood(tmp_path)
+    assert "more than 1024 per row" in str(exc.value)
+    assert exc.value.detail["row_group"] == 0
+
+
+def test_reader_streams_batches_and_stops_at_limit(tmp_path, monkeypatch):
+    chips = [
+        _chip("in-0", "S2B", _LAKEWOOD_CHIP),
+        _chip("out-1", "S2B", _FAR_CHIP),
+        _chip("in-2", "S2B", _LAKEWOOD_CHIP),
+        _chip("in-3", "S2B", _LAKEWOOD_CHIP),
+        _chip("in-4", "S2B", _LAKEWOOD_CHIP),
+    ]
+    directory = tmp_path / _PREFIX / _AGG_9X
+    directory.mkdir(parents=True)
+    pq.write_table(
+        pa.Table.from_pylist(chips, schema=_SCHEMA),
+        directory / "data_0.parquet",
+        row_group_size=2,
+    )
+    assert pq.ParquetFile(directory / "data_0.parquet").metadata.num_row_groups == 3
+    monkeypatch.setattr(clay_module, "READ_BATCH_ROWS", 1)
+
+    all_records = _lookup_lakewood(tmp_path)
+    assert [r.id for r in all_records] == ["in-0", "in-2", "in-3", "in-4"]
+    assert all(r.dimension == CLAY_V15_DIMENSION for r in all_records)
+
+    limited = _lookup_lakewood(tmp_path, limit=2)
+    assert [r.id for r in limited] == ["in-0", "in-2"]
+
+
+def test_corrupt_parquet_raises_upstream_error(tmp_path):
+    directory = tmp_path / _PREFIX / _AGG_9X
+    directory.mkdir(parents=True)
+    # 36 bytes whose footer claims a 1.9 GB metadata block (pyarrow raises
+    # ArrowInvalid, which is not an OSError).
+    (directory / "data_0.parquet").write_bytes(
+        b"PAR1" + b"\x00" * 24 + (1919251567).to_bytes(4, "little") + b"PAR1"
+    )
+    with pytest.raises(UpstreamError) as exc:
+        _lookup_lakewood(tmp_path)
+    assert exc.value.category is ErrorCategory.UPSTREAM
+    assert "could not read" in str(exc.value)
+    assert exc.value.detail["path"].endswith("data_0.parquet")
+
+
+def test_layout_error_sanitizes_and_truncates_names(tmp_path):
+    root = tmp_path / _PREFIX / "aggregated"
+    root.mkdir(parents=True)
+    hostile = "\x1b[31m" + "A" * 200
+    (root / hostile).mkdir()
+    with pytest.raises(UpstreamError) as exc:
+        _lookup_lakewood(tmp_path)
+    message = str(exc.value)
+    assert "\x1b" not in message
+    assert "A" * 65 not in message
+    (found,) = exc.value.detail["found"]
+    assert len(found) == 64
+    assert found.startswith("?[31m")
+    assert found.endswith("...")
+    assert found in message

@@ -16,6 +16,7 @@ category (Req 11.2, 11.5).
 
 from __future__ import annotations
 
+import asyncio
 from typing import Dict, Iterable, List, Optional, Sequence
 
 from geo_common.models import (
@@ -523,17 +524,25 @@ class GeoFoundationModelsServer(BaseGeoServer):
         grid-zone partitions the bbox touches, including the adjacent
         latitude band near a band edge, because tiles overlap band
         boundaries). The bbox area is gated and the number of returned records
-        is capped at ``limit`` (default 50) so the response stays small; the
-        dataset only publishes June 2024 and June 2025, so a range outside
+        is capped at ``limit`` (default 50, at most 500) so the response stays
+        small; a bbox that touches more than 4 partitions (geohash cells or
+        grid zones) is refused, so split a long, thin box into smaller ones.
+        The dataset only publishes June 2024 and June 2025, so a range outside
         those returns no records. Cost: a lookup that finds a matching file
         reads files of about 70-330 MiB, and can take tens of seconds to
-        minutes from outside us-west-2 and about 1-2 GiB of memory; a bbox
-        with no matching file returns in seconds. If the dataset's partition
-        layout no longer matches what the reader expects, or S3 listing or
-        reading fails, the call raises an error instead of returning an empty
-        list, so an empty result is not a hidden failure.
+        minutes from outside us-west-2; a bbox with no matching file returns
+        in seconds. Each file is decoded in batches of 4,096 rows, so memory
+        follows the batch rather than the file, and a file over 1 GiB or
+        262,144 rows, or an embedding that is not 1024 values long, is an
+        upstream error. The lookup runs in a worker thread, so other tool
+        calls are served meanwhile. If the dataset's partition layout no
+        longer matches what the reader expects, or S3 listing or reading
+        fails (including malformed Parquet), the call raises an error instead
+        of returning an empty list, so an empty result is not a hidden
+        failure.
         """
-        return _lookup_embeddings(
+        return await asyncio.to_thread(
+            _lookup_embeddings,
             bbox=bbox,
             start=start,
             end=end,

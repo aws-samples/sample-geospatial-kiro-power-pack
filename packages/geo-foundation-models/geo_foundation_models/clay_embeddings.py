@@ -35,16 +35,22 @@ retrieved vector with a locally computed one (e.g. via ``detect_change``).
 
 Because the parquet partition files are large (100s of MB) and a bbox can match
 many cells, retrieval is **bounded**: the bbox area is gated like
-``vector_features`` (Req 7.12 spirit) and the number of returned embeddings is
-capped (``limit``), so a single call never returns an oversized result.
+``vector_features`` (Req 7.12 spirit), the number of returned embeddings is
+capped (``limit``, at most :data:`MAX_LOOKUP_LIMIT`), and a bbox may touch at
+most :data:`MAX_LOOKUP_PARTITIONS` spatial partitions, so a single call never
+returns an oversized result or fans out over a thin, wide strip. The reader
+also caps each file's size (:data:`MAX_PARQUET_FILE_BYTES`) and row count
+(:data:`MAX_PARQUET_ROWS`) before decoding it, and decodes it in batches of
+:data:`READ_BATCH_ROWS` rows, so peak memory follows the batch size rather
+than whatever the upstream file contains.
 
 **Latency note (measured against the live bucket):** spatial pruning is cheap -
 reading only the ``bbox`` column to skip non-overlapping files takes a few
 seconds. But each file is a single large ZSTD row group (about 70-185 MiB for
 ``scene``, about 330 MiB for ``aggregated``), so returning *any* embedding from
 a matching file requires downloading that file's whole embedding column. From
-outside ``us-west-2`` that can take tens of seconds to minutes and 1-2 GiB of
-memory, well beyond a typical interactive MCP timeout. This reader is
+outside ``us-west-2`` that can take tens of seconds to minutes, well beyond a
+typical interactive MCP timeout. This reader is
 therefore best run **in-region** (e.g. on AWS in ``us-west-2``) or as a
 batch/ingest job that loads embeddings into a vector store
 (``geo-embedding-search``); treat remote interactive calls as best-effort. The
@@ -78,6 +84,11 @@ __all__ = [
     "AVAILABLE_PERIODS",
     "DEFAULT_LOOKUP_LIMIT",
     "DEFAULT_MAX_LOOKUP_AREA_KM2",
+    "MAX_LOOKUP_LIMIT",
+    "MAX_LOOKUP_PARTITIONS",
+    "MAX_PARQUET_FILE_BYTES",
+    "MAX_PARQUET_ROWS",
+    "READ_BATCH_ROWS",
     "available_periods",
     "geohash_l2_partitions",
     "gzd_partitions",
@@ -113,6 +124,34 @@ def available_periods() -> List[str]:
 #: carries a 1024-float vector, so the cap keeps the response small enough for a
 #: calling agent to consume.
 DEFAULT_LOOKUP_LIMIT = 50
+
+#: Hard maximum for ``limit``. A record serializes to about 21.8 KB of JSON, so
+#: 500 records is about 11 MB, the largest response one lookup may return.
+MAX_LOOKUP_LIMIT = 500
+
+#: Maximum number of spatial partitions (``geohash_l2`` cells for
+#: ``aggregated``, MGRS grid zones for ``scene``) one lookup may read. Every
+#: square bbox under the default area gate needs at most 4, even at a
+#: cell/zone corner; a thin strip that passes the area gate can need dozens
+#: (an 11 m tall global strip touches 32 geohash cells), so this bounds the
+#: work per call. Over the published months that is at most
+#: ``MAX_LOOKUP_PARTITIONS * len(AVAILABLE_PERIODS)`` partition prefixes.
+MAX_LOOKUP_PARTITIONS = 4
+
+#: Per-file caps the reader checks before decoding a parquet file. Today's
+#: largest file is about 333 MiB with 88,547 rows, so these leave about 3x
+#: headroom; a file over either cap is reported as an upstream error rather
+#: than decoded. The row cap matters because the size cap alone cannot bound
+#: decoded memory: a 55 KB all-zero ZSTD file can hold 524,288 rows.
+MAX_PARQUET_FILE_BYTES = 1_073_741_824
+MAX_PARQUET_ROWS = 262_144
+
+#: Rows decoded at a time. One batch of 1024-float embeddings is about 16 MiB
+#: of float32, which bounds the reader's peak memory per file.
+READ_BATCH_ROWS = 4_096
+
+#: Longest upstream object name quoted in an error message.
+_MAX_QUOTED_NAME_CHARS = 64
 
 #: Default cap on the bbox area (km²) accepted for a lookup. A 2,560 m MajorTOM
 #: grid means a large bbox matches an enormous number of cells; this bounds the
@@ -416,8 +455,10 @@ def lookup_embeddings(
     from ``bbox``; both intersected with the available ``(year, month)``
     periods for the ``[start, end]`` range), then asks ``reader`` for up to
     ``limit`` rows and returns them as :class:`EmbeddingRecord`\\ s. ``limit``
-    is clamped to a positive value and always enforced, so the response stays
-    small.
+    must be between 1 and :data:`MAX_LOOKUP_LIMIT` and is always enforced, so
+    the response stays small. A bbox that touches more than
+    :data:`MAX_LOOKUP_PARTITIONS` spatial partitions is refused before any
+    read; split it into smaller boxes.
 
     ``product`` is ``"aggregated"`` (default; one record per cell per month) or
     ``"scene"`` (per Sentinel-2 scene). ``reader`` defaults to
@@ -436,13 +477,46 @@ def lookup_embeddings(
             source=_SOURCE,
             detail={"parameter": "limit", "value": limit},
         )
+    if limit > MAX_LOOKUP_LIMIT:
+        raise ValidationError(
+            "limit must be at most %d (got %r); narrow the bbox or split it "
+            "into smaller boxes" % (MAX_LOOKUP_LIMIT, limit),
+            source=_SOURCE,
+            detail={"parameter": "limit", "value": limit, "max": MAX_LOOKUP_LIMIT},
+        )
 
     validated = _validate_lookup_bbox(bbox, max_area_km2)
     periods = periods_in_range(start, end)
     if not periods:
         # No published data in the requested range: an empty result, no scan.
         return []
-    gzds = gzd_partitions(validated) if product == "scene" else []
+    if product == "scene":
+        gzds = gzd_partitions(validated)
+        cells = gzds
+        kind = "MGRS grid zones"
+    else:
+        gzds = []
+        cells = geohash_l2_partitions(validated)
+        kind = "geohash_l2 cells"
+    if len(cells) > MAX_LOOKUP_PARTITIONS:
+        raise ValidationError(
+            "bbox spans %d %s; one lookup reads at most %d (at most %d "
+            "partition prefixes over the %d published months). Split the bbox "
+            "into smaller boxes."
+            % (
+                len(cells),
+                kind,
+                MAX_LOOKUP_PARTITIONS,
+                MAX_LOOKUP_PARTITIONS * len(AVAILABLE_PERIODS),
+                len(AVAILABLE_PERIODS),
+            ),
+            source=_SOURCE,
+            detail={
+                "parameter": "bbox",
+                "partitions": len(cells),
+                "max": MAX_LOOKUP_PARTITIONS,
+            },
+        )
 
     active_reader = reader if reader is not None else S3ParquetEmbeddingReader()
     rows = active_reader(
@@ -461,6 +535,20 @@ def lookup_embeddings(
     return records
 
 
+def _quote_name(name: Any) -> str:
+    """An upstream object name made safe to quote in an error message.
+
+    Non-printable characters (control codes, terminal escapes, bidi
+    overrides) become ``?`` and the result is truncated to
+    :data:`_MAX_QUOTED_NAME_CHARS` characters, so a bucket listing cannot
+    smuggle long or invisible text into the agent's context.
+    """
+    cleaned = "".join(ch if ch.isprintable() else "?" for ch in str(name))
+    if len(cleaned) > _MAX_QUOTED_NAME_CHARS:
+        cleaned = cleaned[: _MAX_QUOTED_NAME_CHARS - 3] + "..."
+    return cleaned
+
+
 class S3ParquetEmbeddingReader:
     """Default reader: streams matching rows from the open dataset over S3.
 
@@ -471,16 +559,29 @@ class S3ParquetEmbeddingReader:
     but is imported lazily, so importing this module - and the rest of
     ``geo-foundation-models`` - stays cheap and needs no network access.
 
+    Each file is bounded before it is decoded: a file larger than
+    :data:`MAX_PARQUET_FILE_BYTES`, with more than :data:`MAX_PARQUET_ROWS`
+    rows, or whose footer reports more embedding values than 1024 per row
+    raises :class:`~geo_common.errors.UpstreamError`. The file is then read
+    one row group at a time in batches of :data:`READ_BATCH_ROWS` rows: a
+    first pass over the small ``bbox`` column finds the overlapping rows, and
+    a second pass decodes the full columns only for row groups with matches,
+    keeping just the matching rows of each batch. Peak memory therefore
+    follows the batch size, not the file. A row whose ``embedding`` is not
+    1024 values long raises :class:`~geo_common.errors.UpstreamError`.
+
     A partition prefix that does not exist is skipped (open ocean, or an
-    adjacent band with no data). Any other listing or read failure raises
+    adjacent band with no data). Any other listing or read failure, including
+    a malformed Parquet file (``pyarrow.ArrowException``), raises
     :class:`~geo_common.errors.UpstreamError`. When *every* candidate partition
     is missing, the product root is listed once: if it has no partitions of the
     expected kind (``geohash_l2=`` / ``gzd=``), the dataset layout has changed
-    and an :class:`~geo_common.errors.UpstreamError` names the expected and
-    found layout instead of returning an empty result. ``filesystem`` defaults
-    to an anonymous ``pyarrow.fs.S3FileSystem``; inject another
-    ``pyarrow.fs.FileSystem`` (e.g. ``LocalFileSystem`` with ``bucket`` set to a
-    local directory) to read a local mirror.
+    and an :class:`~geo_common.errors.UpstreamError` names the expected layout
+    and up to 5 of the names found (sanitized and truncated) instead of
+    returning an empty result. ``filesystem`` defaults to an anonymous
+    ``pyarrow.fs.S3FileSystem``; inject another ``pyarrow.fs.FileSystem``
+    (e.g. ``LocalFileSystem`` with ``bucket`` set to a local directory) to
+    read a local mirror.
     """
 
     def __init__(
@@ -529,9 +630,11 @@ class S3ParquetEmbeddingReader:
         limit: int,
     ) -> Iterable[EmbeddingRow]:
         try:
-            import numpy as np  # noqa: PLC0415
+            import numpy  # noqa: F401, PLC0415
+            import pyarrow  # noqa: F401, PLC0415
+            import pyarrow.compute  # noqa: F401, PLC0415
             import pyarrow.fs as pafs  # noqa: PLC0415
-            import pyarrow.parquet as pq  # noqa: PLC0415
+            import pyarrow.parquet  # noqa: F401, PLC0415
         except ImportError as exc:  # pragma: no cover - exercised only without pyarrow
             raise RuntimeError(
                 "lookup_embeddings could not import pyarrow, which "
@@ -541,21 +644,11 @@ class S3ParquetEmbeddingReader:
                 "inject a custom reader)."
             ) from exc
 
-        min_lon, min_lat, max_lon, max_lat = bbox
         fs = (
             self.filesystem
             if self.filesystem is not None
             else pafs.S3FileSystem(anonymous=True, region=self.region)
         )
-        wanted = [
-            "chips_id",
-            "cell_id",
-            "stac_item_id",
-            "collection",
-            "datetime",
-            "embedding",
-            "bbox",
-        ]
         geohashes = geohash_l2_partitions(bbox) if product == "aggregated" else []
         candidates = self._partition_paths(product, periods, gzds, geohashes)
 
@@ -566,17 +659,92 @@ class S3ParquetEmbeddingReader:
             if files is None:
                 continue
             existing += 1
-            for file_path in files:
-                try:
-                    pf = pq.ParquetFile(fs.open_input_file(file_path))
-                    # Cheap first pass: read only the small ``bbox`` struct
-                    # column to find rows that overlap the query bbox, so a
-                    # file with no overlap is skipped without ever decoding the
-                    # large embedding column.
-                    bbox_tbl = pf.read(columns=["bbox"])
-                    if bbox_tbl.num_rows == 0:
-                        continue
-                    col = bbox_tbl.column("bbox").combine_chunks()
+            for file_path, size in files:
+                for row in self._read_file(
+                    fs, file_path, size, bbox, limit - emitted
+                ):
+                    yield row
+                    emitted += 1
+                    if emitted >= limit:
+                        return
+
+        if candidates and existing == 0:
+            self._check_layout(fs, product)
+
+    @staticmethod
+    def _read_file(
+        fs,
+        file_path: str,
+        size: Optional[int],
+        bbox: Tuple[float, float, float, float],
+        remaining: int,
+    ) -> Iterable[EmbeddingRow]:
+        """Yield up to ``remaining`` rows of one file that overlap ``bbox``.
+
+        Checks the file's size and footer against the per-file caps before
+        decoding anything, then streams it per row group in
+        :data:`READ_BATCH_ROWS` batches (see the class docstring). The caps
+        are read at call time, so tests can lower them.
+        """
+        import numpy as np  # noqa: PLC0415
+        import pyarrow as pa  # noqa: PLC0415
+        import pyarrow.compute as pc  # noqa: PLC0415
+        import pyarrow.parquet as pq  # noqa: PLC0415
+
+        max_bytes = MAX_PARQUET_FILE_BYTES
+        max_rows = MAX_PARQUET_ROWS
+        batch_rows = READ_BATCH_ROWS
+        if size is not None and size > max_bytes:
+            raise UpstreamError(
+                "%s is %d bytes, over the reader's limit of %d bytes"
+                % (file_path, size, max_bytes),
+                source=_SOURCE,
+                detail={"path": file_path, "size": size, "max_bytes": max_bytes},
+            )
+        min_lon, min_lat, max_lon, max_lat = bbox
+        wanted = [
+            "chips_id",
+            "cell_id",
+            "stac_item_id",
+            "collection",
+            "datetime",
+            "embedding",
+            "bbox",
+        ]
+        try:
+            pf = pq.ParquetFile(fs.open_input_file(file_path))
+            meta = pf.metadata
+            if meta.num_rows > max_rows:
+                raise UpstreamError(
+                    "%s has %d rows, over the reader's limit of %d rows"
+                    % (file_path, meta.num_rows, max_rows),
+                    source=_SOURCE,
+                    detail={
+                        "path": file_path,
+                        "rows": meta.num_rows,
+                        "max_rows": max_rows,
+                    },
+                )
+            missing = [c for c in wanted if c not in pf.schema_arrow.names]
+            if missing:
+                raise UpstreamError(
+                    "%s lacks the column(s) %s"
+                    % (file_path, ", ".join(missing)),
+                    source=_SOURCE,
+                    detail={"path": file_path, "missing": missing},
+                )
+
+            # First pass: read only the small ``bbox`` struct column, batch by
+            # batch, to find the rows that overlap the query bbox, so a file
+            # with no overlap is skipped without decoding the embeddings.
+            matches: List[Tuple[int, Any]] = []
+            for rg in range(meta.num_row_groups):
+                offset = 0
+                hits = []
+                for batch in pf.iter_batches(
+                    batch_size=batch_rows, row_groups=[rg], columns=["bbox"]
+                ):
+                    col = batch.column(0)
                     xmin = np.asarray(col.field("xmin"))
                     ymin = np.asarray(col.field("ymin"))
                     xmax = np.asarray(col.field("xmax"))
@@ -587,29 +755,85 @@ class S3ParquetEmbeddingReader:
                         & (ymin <= max_lat)
                         & (ymax >= min_lat)
                     )
-                    match_idx = np.nonzero(mask)[0]
-                    if match_idx.size == 0:
-                        continue
-                    # Only now (a file with matches) decode the full set of
-                    # columns, take the bounded set of matching rows, and yield
-                    # them.
-                    take_idx = match_idx[: max(0, limit - emitted)]
-                    rows_tbl = pf.read(columns=wanted).take(take_idx.tolist())
-                except OSError as exc:
-                    raise UpstreamError(
-                        "could not read %s: %s" % (file_path, exc),
-                        source=_SOURCE,
-                        detail={"path": file_path},
-                        original=str(exc) or type(exc).__name__,
-                    ) from exc
-                for row in rows_tbl.to_pylist():
-                    yield row
-                    emitted += 1
-                    if emitted >= limit:
-                        return
+                    found = np.nonzero(mask)[0]
+                    if found.size:
+                        hits.append(found + offset)
+                    offset += batch.num_rows
+                if hits:
+                    matches.append((rg, np.concatenate(hits)))
+            if not matches:
+                return
 
-        if candidates and existing == 0:
-            self._check_layout(fs, product)
+            embedding_leaves = [
+                j
+                for j in range(meta.num_columns)
+                if meta.row_group(0).column(j).path_in_schema.split(".")[0]
+                == "embedding"
+            ]
+
+            # Second pass: decode the full columns only for row groups with
+            # matches, keep just the matching rows of each batch.
+            emitted = 0
+            for rg, rg_hits in matches:
+                rg_meta = meta.row_group(rg)
+                values = sum(rg_meta.column(j).num_values for j in embedding_leaves)
+                if values > rg_meta.num_rows * CLAY_V15_DIMENSION:
+                    raise UpstreamError(
+                        "%s row group %d holds %d embedding values for %d rows, "
+                        "more than %d per row"
+                        % (
+                            file_path,
+                            rg,
+                            values,
+                            rg_meta.num_rows,
+                            CLAY_V15_DIMENSION,
+                        ),
+                        source=_SOURCE,
+                        detail={"path": file_path, "row_group": rg},
+                    )
+                offset = 0
+                for batch in pf.iter_batches(
+                    batch_size=batch_rows, row_groups=[rg], columns=wanted
+                ):
+                    n = batch.num_rows
+                    local = rg_hits[(rg_hits >= offset) & (rg_hits < offset + n)]
+                    offset += n
+                    if local.size == 0:
+                        continue
+                    local = local[: remaining - emitted] - (offset - n)
+                    taken = batch.take(pa.array(local))
+                    lengths = np.asarray(
+                        pc.list_value_length(taken.column("embedding")).fill_null(-1)
+                    )
+                    bad = np.nonzero(lengths != CLAY_V15_DIMENSION)[0]
+                    if bad.size:
+                        length = int(lengths[bad[0]])
+                        raise UpstreamError(
+                            "%s has an embedding of length %s; expected %d"
+                            % (
+                                file_path,
+                                length if length >= 0 else "null",
+                                CLAY_V15_DIMENSION,
+                            ),
+                            source=_SOURCE,
+                            detail={
+                                "path": file_path,
+                                "length": length if length >= 0 else None,
+                                "expected": CLAY_V15_DIMENSION,
+                            },
+                        )
+                    for row in taken.to_pylist():
+                        yield row
+                        emitted += 1
+                        if emitted >= remaining:
+                            return
+        except (OSError, pa.ArrowException) as exc:
+            raise UpstreamError(
+                "could not read %s: %s" % (file_path, exc),
+                source=_SOURCE,
+                detail={"path": file_path},
+                original=str(exc) or type(exc).__name__,
+            ) from exc
 
     def _check_layout(self, fs, product: str) -> None:
         """Raise if the product root has no partitions of the expected kind.
@@ -618,7 +842,9 @@ class S3ParquetEmbeddingReader:
         that does use the expected partition key means the dataset simply has
         no data for the bbox/period (a legitimate empty result); a root that
         does not means the dataset layout changed and the reader needs an
-        update, which must not look like "no embeddings here".
+        update, which must not look like "no embeddings here". The names
+        quoted from the listing are upstream-controlled, so at most 5 are
+        quoted, each sanitized and truncated by :func:`_quote_name`.
         """
         import pyarrow.fs as pafs  # noqa: PLC0415
 
@@ -644,7 +870,8 @@ class S3ParquetEmbeddingReader:
             ) from exc
         if any(name.startswith(expected) for name in names):
             return
-        found = ", ".join(names[:5]) if names else "nothing; the path does not exist"
+        quoted = [_quote_name(name) for name in names[:5]]
+        found = ", ".join(quoted) if quoted else "nothing; the path does not exist"
         if len(names) > 5:
             found += ", ..."
         raise UpstreamError(
@@ -652,14 +879,15 @@ class S3ParquetEmbeddingReader:
             "'%s...' partitions under %s (found: %s); lookup_embeddings needs "
             "an update" % (expected, root, found),
             source=_SOURCE,
-            detail={"root": root, "expected": expected, "found": names[:5]},
+            detail={"root": root, "expected": expected, "found": quoted},
         )
 
     @staticmethod
-    def _list_partition(fs, path: str) -> Optional[List[str]]:
-        """List ``*.parquet`` files directly under ``path``.
+    def _list_partition(fs, path: str) -> Optional[List[Tuple[str, Optional[int]]]]:
+        """List ``*.parquet`` files directly under ``path`` with their sizes.
 
-        Returns ``None`` when the partition prefix does not exist, so the
+        Returns ``(path, size)`` pairs (``size`` in bytes, as reported by the
+        listing), or ``None`` when the partition prefix does not exist, so the
         caller can skip it. Any other listing failure (access denied, network,
         a throttled request) raises :class:`UpstreamError` rather than being
         mistaken for an empty partition.
@@ -679,7 +907,7 @@ class S3ParquetEmbeddingReader:
                 original=str(exc) or type(exc).__name__,
             ) from exc
         return sorted(
-            entry.path
+            (entry.path, entry.size)
             for entry in infos
             if entry.type == pafs.FileType.File and entry.path.endswith(".parquet")
         )
