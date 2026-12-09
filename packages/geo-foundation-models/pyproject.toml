@@ -31,7 +31,7 @@ dependencies = [
     # v1.5 GeoParquet dataset with pyarrow, so the default install (the
     # path-based `uvx --from ./packages/geo-foundation-models ...` command)
     # must provide it.
-    "pyarrow>=14",
+    "pyarrow>=14.0.1",
 ]
 
 [project.optional-dependencies]
@@ -39,7 +39,7 @@ dev = ["pytest>=8.0,<9", "pytest-asyncio>=0.23,<1", "hypothesis>=6.100"]
 # Backwards-compatible alias: pyarrow is now a core dependency and installed by
 # default, so this extra adds nothing. Kept so existing
 # `geo-foundation-models[clay-lookup]` install instructions keep working.
-clay-lookup = ["pyarrow>=14"]
+clay-lookup = ["pyarrow>=14.0.1"]
 # Optional: the AWS SageMaker transport for the real-weight RemoteEndpointBackend
 # (embed via a named SageMaker runtime endpoint). The generic HTTPS transport
 # needs only httpx (already a core dependency), so this extra is required solely
