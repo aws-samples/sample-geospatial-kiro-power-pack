@@ -162,6 +162,64 @@ def test_parse_crs_rejects_bad_values(value) -> None:
     assert exc.value.detail["parameter"] == "crs"
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("EPSG:4326", "EPSG:4326"),
+        (" epsg:32613 ", "EPSG:32613"),
+        ("ESRI:102003", "ESRI:102003"),
+        ("OGC:CRS84", "OGC:CRS84"),
+        ("ogc:CRS84", "OGC:CRS84"),  # the authority is case-insensitive, OGC codes are not
+    ],
+)
+def test_parse_crs_accepts_authority_codes(value, expected) -> None:
+    crs = parse_crs(value, parameter="crs")
+    assert ":".join(crs.to_authority()) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "+init=/dev/stdin:x",
+        "+proj=longlat +datum=WGS84 +no_defs",
+        'GEOGCS["WGS 84"]',
+        '{"type": "GeographicCRS"}',
+        "urn:ogc:def:crs:EPSG::4326",
+        "http://www.opengis.net/def/crs/EPSG/0/4326",
+        "EPSG:",
+        "EPSG:4326 +towgs84",
+        "EPSG:4326\n+init=/dev/stdin:x",
+        "IAU_2015:30100",
+    ],
+)
+def test_parse_crs_rejects_non_authority_forms_before_pyproj(value, monkeypatch) -> None:
+    """Anything but an authority code is refused before pyproj is called."""
+    import pyproj
+
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("pyproj must not be called for a rejected crs")
+
+    monkeypatch.setattr(pyproj.CRS, "from_user_input", record)
+    monkeypatch.setattr(pyproj.CRS, "from_authority", record)
+    with pytest.raises(ValidationError) as exc:
+        parse_crs(value, parameter="window")
+    assert "crs must be an authority code" in str(exc.value)
+    assert "OGC:CRS84" in str(exc.value)
+    assert exc.value.detail == {"parameter": "window"}
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", ["EPSG:999999999", "ESRI:1", "OGC:NOPE"])
+def test_parse_crs_unknown_authority_code(value) -> None:
+    with pytest.raises(ValidationError) as exc:
+        parse_crs(value, parameter="crs")
+    assert "is not a CRS pyproj recognizes" in str(exc.value)
+    assert exc.value.detail == {"parameter": "crs"}
+
+
 def test_lonlat_detection() -> None:
     assert looks_lonlat_bbox(LONLAT_BOX) is True
     assert looks_lonlat_bbox(UTM_ENVELOPE) is False

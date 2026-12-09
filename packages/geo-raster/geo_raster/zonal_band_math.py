@@ -52,6 +52,7 @@ from geo_raster.models import FeatureCollection, RasterGrid, ZoneStat
 from geo_raster.reader import DEFAULT_S3_REGION, read_raster_grid
 from geo_raster.window_models import PixelWindow, RasterArray
 from geo_raster.window_reader import (
+    MAX_ZONAL_VALUES_ENV,
     WindowArg,
     _check_budget,
     _coerce_window,
@@ -59,6 +60,7 @@ from geo_raster.window_reader import (
     _normalize_token,
     _parse_expression_tokens,
     _resolve_budget,
+    _resolve_zonal_budget,
     _token_sort_key,
     _validate_href,
     resolve_pixel_window,
@@ -241,6 +243,7 @@ async def zonal_band_math(
     region: str = DEFAULT_S3_REGION,
     readers: Optional[Mapping[object, ByteRangeReader]] = None,
     crs: Optional[str] = None,
+    max_values: Optional[int] = None,
 ) -> List[ZoneStat]:
     """Compute a per-pixel band-math index across assets, summarized per zone.
 
@@ -267,6 +270,10 @@ async def zonal_band_math(
     crs:
         CRS of the zone coordinates (e.g. ``"EPSG:4326"``); the zones are
         transformed to the assets' CRS. ``None`` means they already are in it.
+    max_values:
+        Cap on the union window of the zones (width x height pixels) read from
+        each asset. ``None`` resolves ``GEO_RASTER_MAX_ZONAL_VALUES`` or the
+        default of 16,777,216.
 
     Returns
     -------
@@ -280,13 +287,15 @@ async def zonal_band_math(
     ------
     ValidationError
         For malformed ``assets``/``expression``/``stats``/zones/``crs``, a
-        referenced band with no asset, or band assets that do not share a
-        common pixel grid over the read window (Requirement 7.12).
+        referenced band with no asset, band assets that do not share a
+        common pixel grid over the read window (Requirement 7.12), or a union
+        window over ``max_values`` (raised before any tile is read).
     """
     requested = _validate_stats(stats, source=_SOURCE)
     assets_by_token = _normalize_assets(assets)
     node, referenced = _parse_expression_tokens(expression, source_id=_SOURCE)
     _check_missing(referenced, assets_by_token)
+    budget = _resolve_zonal_budget(max_values)
     if crs is not None:
         parse_crs(crs, parameter="crs")
 
@@ -324,6 +333,8 @@ async def zonal_band_math(
                 http=client if reader_t is None else None,
                 region=region,
                 reader=reader_t,
+                max_values=budget,
+                budget_name=MAX_ZONAL_VALUES_ENV,
             )
 
         index_grid = _evaluate_index(grids, referenced, node, key_of=_normalize_token)

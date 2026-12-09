@@ -30,12 +30,14 @@ from geo_common.models import (
 )
 from geo_common.server import BaseGeoServer
 
+from geo_raster._netguard import AddressPolicy, GuardedAsyncTransport
 from geo_raster.cog import ByteRangeReader
 from geo_raster.models import FeatureCollection, ZoneStat
 from geo_raster.reader import DEFAULT_S3_REGION
 from geo_raster.window_models import GeoWindow, PixelWindow, RasterArray
 from geo_raster.window_reader import (
     _resolve_budget,
+    _resolve_zonal_budget,
     band_math as _band_math,
     read_window as _read_window,
 )
@@ -59,11 +61,19 @@ class GeoRasterServer(BaseGeoServer):
     COGs), and ``zonal_band_math`` (a per-pixel band-math index across separate
     single-band COGs reduced to per-zone statistics). ``read_window`` and
     ``band_math`` responses are bounded by a value budget
-    (``max_window_values``, from ``GEO_RASTER_MAX_WINDOW_VALUES`` by default).
-    All outbound reads share the inherited
+    (``max_window_values``, from ``GEO_RASTER_MAX_WINDOW_VALUES`` by default),
+    and the zonal tools' union window by ``max_zonal_values`` (from
+    ``GEO_RASTER_MAX_ZONAL_VALUES``). All outbound reads share the inherited
     :class:`HttpClient`, so they inherit retry/backoff and the 30-second
     per-request timeout; an S3 read failure after those retries aborts with
     local storage unchanged (Requirement 12.6).
+
+    Asset hrefs come from the agent, so the default client refuses hosts that
+    are or resolve to loopback, link-local (including instance metadata),
+    private or reserved addresses, checked against the address actually
+    connected to. An operator who serves rasters internally lists those hosts
+    or networks in ``GEO_ALLOW_PRIVATE_HOSTS``; a malformed entry fails startup.
+    An injected ``http`` client is used as given.
     """
 
     pillar = "B"
@@ -91,10 +101,20 @@ class GeoRasterServer(BaseGeoServer):
         http: Optional[HttpClient] = None,
         region: str = DEFAULT_S3_REGION,
         max_window_values: Optional[int] = None,
+        max_zonal_values: Optional[int] = None,
     ) -> None:
-        # Resolved first, so a malformed GEO_RASTER_MAX_WINDOW_VALUES fails the
+        # Resolved first, so a malformed GEO_RASTER_MAX_WINDOW_VALUES,
+        # GEO_RASTER_MAX_ZONAL_VALUES or GEO_ALLOW_PRIVATE_HOSTS fails the
         # server at startup with a ValidationError naming the variable.
         self.max_window_values = _resolve_budget(max_window_values)
+        self.max_zonal_values = _resolve_zonal_budget(max_zonal_values)
+        if http is None:
+            http = HttpClient(
+                transport=GuardedAsyncTransport(
+                    AddressPolicy.from_env(source=self.server_name),
+                    source=self.server_name,
+                )
+            )
         super().__init__(http=http)
         self.region = region
         self.register_tool("zonal_statistics", self.zonal_statistics)
@@ -192,14 +212,26 @@ class GeoRasterServer(BaseGeoServer):
         ``zones`` is inline GeoJSON in the raster's CRS (UTM metres for
         Sentinel-2) unless ``crs`` names the zones' CRS, e.g. ``"EPSG:4326"``
         for lon/lat GeoJSON; the zones are then transformed to the raster's CRS.
-        There is no default CRS. When every zone is ``no_data`` because lon/lat
-        zones were passed to a projected raster without ``crs``, each result
-        carries a ``hint`` naming the raster's CRS and the fix.
+        ``crs`` must be an authority code: ``EPSG:<number>``,
+        ``ESRI:<number>`` or an OGC code such as ``OGC:CRS84``; PROJ strings,
+        WKT and PROJJSON are rejected. There is no default CRS. When every zone
+        is ``no_data`` because lon/lat zones were passed to a projected raster
+        without ``crs``, each result carries a ``hint`` naming the raster's CRS
+        and the fix.
+
+        The union window of the zones may hold at most 16,777,216 pixels by
+        default, set by the ``GEO_RASTER_MAX_ZONAL_VALUES`` environment
+        variable; a larger window is rejected before any pixel is read. Split
+        far-apart zones into separate, spatially compact calls.
 
         A very high-vertex perimeter can make this call slow or fail on the
         request payload alone — independent of the (often small) raster window.
         Reduce the geometry first with ``geo-ops.simplify`` (shape-preserving)
         → ``convex_hull`` → bbox.
+
+        ``raster_href`` is refused when its host is or resolves to a loopback,
+        link-local, private or reserved address, unless the operator lists the
+        host in ``GEO_ALLOW_PRIVATE_HOSTS``.
 
         Validation errors for malformed stats/zones (Requirement 8.10
         validation surface) propagate unchanged, as does the ``network`` error
@@ -217,6 +249,7 @@ class GeoRasterServer(BaseGeoServer):
                 region=self.region,
                 reader=reader,
                 crs=crs,
+                max_values=self.max_zonal_values,
             )
         except GeoError:
             raise
@@ -237,15 +270,21 @@ class GeoRasterServer(BaseGeoServer):
         A geo window's ``bbox`` is in the file's CRS (UTM metres for
         Sentinel-2) unless the window also gives ``crs``, e.g.
         ``{"bbox": [-104.95, 39.7, -104.949, 39.701], "crs": "EPSG:4326"}``;
-        the box is then transformed to the file's CRS. There is no default CRS:
-        a lon/lat box without ``crs`` on a projected file is rejected with an
-        error naming the file's CRS.
+        the box is then transformed to the file's CRS. ``crs`` must be an
+        authority code: ``EPSG:<number>``, ``ESRI:<number>`` or an OGC code
+        such as ``OGC:CRS84``; PROJ strings, WKT and PROJJSON are rejected.
+        There is no default CRS: a lon/lat box without ``crs`` on a projected
+        file is rejected with an error naming the file's CRS.
 
         The response is bounded: width x height x bands returned (every band
         when ``bands`` is omitted) may be at most 262,144 values by default, set
         by the ``GEO_RASTER_MAX_WINDOW_VALUES`` environment variable. A larger
         window is rejected before any pixel is read. For statistics over an
         area, use ``zonal_statistics`` or ``zonal_band_math`` instead.
+
+        ``asset_href`` is refused when its host is or resolves to a loopback,
+        link-local, private or reserved address, unless the operator lists the
+        host in ``GEO_ALLOW_PRIVATE_HOSTS``.
 
         Validation errors for a malformed href/window/band list (Requirement
         7.12) propagate unchanged; any other failure reaching the wrapped source
@@ -293,14 +332,20 @@ class GeoRasterServer(BaseGeoServer):
 
         ``window`` follows ``read_window``: a pixel window, or a geo window
         whose ``bbox`` is in the file's CRS unless the window gives ``crs``
-        (then it is transformed; there is no default CRS, and a lon/lat box
-        without ``crs`` on a projected file is rejected with the fix).
+        (an authority code such as ``EPSG:4326``, ``ESRI:<number>`` or
+        ``OGC:CRS84``; then it is transformed; there is no default CRS, and a
+        lon/lat box without ``crs`` on a projected file is rejected with the
+        fix).
 
         The output is bounded: width x height may be at most 262,144 values by
         default, set by the ``GEO_RASTER_MAX_WINDOW_VALUES`` environment
         variable; a larger window is rejected before any pixel is read. For
         statistics over an area, use ``zonal_band_math`` (or
         ``zonal_statistics``) instead.
+
+        Hrefs whose host is or resolves to a loopback, link-local, private or
+        reserved address are refused, unless the operator lists the host in
+        ``GEO_ALLOW_PRIVATE_HOSTS``.
 
         Validation errors (Requirement 7.12) propagate unchanged; any other
         failure is mapped onto the shared ``Error_Taxonomy`` (Requirement 11.2).
@@ -341,12 +386,22 @@ class GeoRasterServer(BaseGeoServer):
         20 m bands (B8A with B11 or B12), not the 10 m B08.
 
         Zones are in the assets' CRS unless ``crs`` names theirs (e.g.
-        ``"EPSG:4326"``); they are then transformed. There is no default CRS.
+        ``"EPSG:4326"``; an authority code ``EPSG:<number>``,
+        ``ESRI:<number>`` or ``OGC:CRS84``, never a PROJ string, WKT or
+        PROJJSON); they are then transformed. There is no default CRS.
         When every zone is ``no_data`` because lon/lat zones were passed to
         projected assets without ``crs``, each result carries a ``hint``. As
         with ``zonal_statistics``, ``zones`` is inline GeoJSON: reduce a
         high-vertex perimeter with ``geo-ops.simplify`` → ``convex_hull`` →
         bbox before calling so the payload stays small.
+
+        The union window of the zones may hold at most 16,777,216 pixels by
+        default, set by the ``GEO_RASTER_MAX_ZONAL_VALUES`` environment
+        variable; a larger window is rejected before any pixel is read. Hrefs
+        whose host is or resolves to a loopback, link-local, private or
+        reserved address are refused, unless the operator lists the host in
+        ``GEO_ALLOW_PRIVATE_HOSTS``.
+
         Validation errors (Requirement 7.12) propagate
         unchanged; any other failure is mapped onto the shared ``Error_Taxonomy``
         (Requirement 11.2).
@@ -360,6 +415,7 @@ class GeoRasterServer(BaseGeoServer):
                 http=self.http,
                 region=self.region,
                 crs=crs,
+                max_values=self.max_zonal_values,
             )
         except GeoError:
             raise

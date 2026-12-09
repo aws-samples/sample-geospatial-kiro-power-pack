@@ -19,6 +19,7 @@ server stays cheap.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Callable, Iterator, List, Sequence, Tuple
 
 from geo_common.cog import CogMetadata
@@ -42,14 +43,25 @@ __all__ = [
 
 _SOURCE = "geo-raster"
 
+#: ``EPSG:<n>`` / ``ESRI:<n>`` (case-insensitive authority, ASCII digits).
+_NUMERIC_AUTHORITY_RE = re.compile(r"(?i:(EPSG|ESRI)):([0-9]{1,9})", re.ASCII)
+#: ``OGC:<code>``, e.g. ``OGC:CRS84``.
+_OGC_AUTHORITY_RE = re.compile(r"(?i:OGC):([A-Za-z0-9]{1,16})", re.ASCII)
+
 BBox = Tuple[float, float, float, float]
 
 
 def parse_crs(value: object, *, parameter: str) -> Any:
-    """Parse a CRS identifier (e.g. ``"EPSG:4326"``) into a ``pyproj.CRS``.
+    """Parse a CRS authority code (e.g. ``"EPSG:4326"``) into a ``pyproj.CRS``.
 
-    A blank or non-string value, or one pyproj does not recognize, raises a
-    :class:`ValidationError` naming ``parameter``.
+    Only authority codes are accepted: ``EPSG:<number>``, ``ESRI:<number>``
+    and OGC codes such as ``OGC:CRS84`` (case-insensitive). PROJ strings, WKT,
+    PROJJSON, URNs and CRS URLs are rejected before pyproj sees them, because
+    PROJ would open the files and URLs they name (``+init=/dev/stdin`` hangs
+    the server). The CRS is built with ``CRS.from_authority``, a local
+    ``proj.db`` lookup. A blank or non-string value, another form, or a code
+    pyproj does not know raises a :class:`ValidationError` naming
+    ``parameter``.
     """
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(
@@ -57,12 +69,27 @@ def parse_crs(value: object, *, parameter: str) -> Any:
             source=_SOURCE,
             detail={"parameter": parameter},
         )
+    text = value.strip()
+    match = _NUMERIC_AUTHORITY_RE.fullmatch(text)
+    if match is not None:
+        authority, code = match.group(1).upper(), match.group(2)
+    else:
+        match = _OGC_AUTHORITY_RE.fullmatch(text)
+        if match is None:
+            raise ValidationError(
+                "crs must be an authority code: EPSG:<number>, ESRI:<number> or an "
+                "OGC code such as OGC:CRS84 (for example 'EPSG:4326'); PROJ "
+                "strings, WKT and PROJJSON are not accepted",
+                source=_SOURCE,
+                detail={"parameter": parameter},
+            )
+        authority, code = "OGC", match.group(1)
     from pyproj import CRS
     from pyproj.exceptions import CRSError
 
     try:
-        return CRS.from_user_input(value.strip())
-    except CRSError as exc:
+        return CRS.from_authority(authority, code)
+    except (CRSError, RecursionError, ValueError) as exc:
         raise ValidationError(
             f"crs {value!r} is not a CRS pyproj recognizes; use an "
             "identifier such as 'EPSG:4326'",

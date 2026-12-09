@@ -36,6 +36,7 @@ from geo_raster.crs_support import (
     zones_to_file_crs,
 )
 from geo_raster.reader import read_raster_grid
+from geo_raster.window_reader import MAX_ZONAL_VALUES_ENV, _resolve_zonal_budget
 
 __all__ = ["compute_zonal_statistics", "zonal_statistics"]
 
@@ -50,6 +51,7 @@ async def zonal_statistics(
     region: str = DEFAULT_S3_REGION,
     reader: Optional[ByteRangeReader] = None,
     crs: Optional[str] = None,
+    max_values: Optional[int] = None,
 ) -> List[ZoneStat]:
     """Per-zone raster statistics (Requirements 8.7, 8.8, 12.6).
 
@@ -66,10 +68,16 @@ async def zonal_statistics(
     ``crs`` is the CRS of the zone coordinates (e.g. ``"EPSG:4326"``); the zones
     are transformed to the raster's CRS. ``None`` means the zones are already in
     the raster's CRS.
+
+    ``max_values`` caps the union window of the zones (width x height pixels);
+    ``None`` resolves ``GEO_RASTER_MAX_ZONAL_VALUES`` or the default of
+    16,777,216. A larger window is rejected after the header is read and
+    before any tile is fetched.
     """
     requested = _validate_stats(
         stats, source=raster_href if isinstance(raster_href, str) else "geo-raster"
     )
+    budget = _resolve_zonal_budget(max_values)
     if crs is not None:
         parse_crs(crs, parameter="crs")
 
@@ -94,6 +102,8 @@ async def zonal_statistics(
         http=http,
         region=region,
         reader=reader,
+        max_values=budget,
+        budget_name=MAX_ZONAL_VALUES_ENV,
     )
     results = compute_zonal_statistics(grid, zones, requested, source="geo-raster")
     if crs is None:

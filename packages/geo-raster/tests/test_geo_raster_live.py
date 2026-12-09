@@ -19,8 +19,15 @@ import time
 import pytest
 
 from geo_common.errors import ValidationError
-from geo_common.http import HttpClient
-from geo_raster import FeatureCollection, band_math, read_window, zonal_band_math, zonal_statistics
+from geo_raster import (
+    FeatureCollection,
+    GeoRasterServer,
+    band_math,
+    read_window,
+    zonal_band_math,
+    zonal_statistics,
+)
+from geo_raster._netguard import GuardedAsyncTransport
 
 pytestmark = [
     pytest.mark.live,
@@ -55,11 +62,14 @@ def _polygon(min_x, min_y, max_x, max_y) -> FeatureCollection:
 
 @pytest.fixture
 async def http():
-    client = HttpClient()
+    # The default server's client, so every live read also passes through the
+    # private-address guard (public HTTPS hosts must keep working).
+    server = GeoRasterServer()
+    assert isinstance(server.http._client._transport, GuardedAsyncTransport)
     try:
-        yield client
+        yield server.http
     finally:
-        await client.aclose()
+        await server.aclose()
 
 
 async def test_live_l1_city_window_rejected_by_budget(http) -> None:

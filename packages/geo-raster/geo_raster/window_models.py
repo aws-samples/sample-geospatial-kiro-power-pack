@@ -62,9 +62,11 @@ class GeoWindow(BaseModel):
     crs: Optional[str] = Field(
         default=None,
         description=(
-            "Optional CRS of bbox, e.g. 'EPSG:4326'; the box is transformed to "
-            "the file's CRS. Omit it when the box is already in the file's CRS; "
-            "there is no default."
+            "Optional CRS of bbox as an authority code: EPSG:<number> (e.g. "
+            "'EPSG:4326'), ESRI:<number> or an OGC code such as 'OGC:CRS84'; "
+            "PROJ strings, WKT and PROJJSON are not accepted. The box is "
+            "transformed to the file's CRS. Omit it when the box is already in "
+            "the file's CRS; there is no default."
         ),
     )
 

@@ -59,8 +59,11 @@ __all__ = [
     "band_math",
     "resolve_pixel_window",
     "window_value_budget",
+    "zonal_value_budget",
     "DEFAULT_MAX_WINDOW_VALUES",
     "MAX_WINDOW_VALUES_ENV",
+    "DEFAULT_MAX_ZONAL_VALUES",
+    "MAX_ZONAL_VALUES_ENV",
     "DEFAULT_S3_REGION",
 ]
 
@@ -71,6 +74,12 @@ WindowArg = Union[PixelWindow, GeoWindow, Dict[str, object]]
 DEFAULT_MAX_WINDOW_VALUES = 262_144
 #: Environment variable that overrides :data:`DEFAULT_MAX_WINDOW_VALUES`.
 MAX_WINDOW_VALUES_ENV = "GEO_RASTER_MAX_WINDOW_VALUES"
+#: Default zonal value budget: the union window of the zones may hold at most
+#: 4096 x 4096 pixels (a 41 km square of Sentinel-2 10 m pixels). The zonal
+#: tools hold the window as Python floats, so this bounds their memory.
+DEFAULT_MAX_ZONAL_VALUES = 16_777_216
+#: Environment variable that overrides :data:`DEFAULT_MAX_ZONAL_VALUES`.
+MAX_ZONAL_VALUES_ENV = "GEO_RASTER_MAX_ZONAL_VALUES"
 
 _SOURCE = "geo-raster"
 _BAND_TOKEN = re.compile(r"^B(\d+)$")
@@ -275,23 +284,35 @@ def window_value_budget(env: Optional[Mapping[str, str]] = None) -> int:
     a positive integer raises :class:`ValidationError` naming the variable, so a
     typo fails at server startup instead of silently changing the limit.
     """
-    raw = ((env if env is not None else os.environ).get(MAX_WINDOW_VALUES_ENV) or "").strip()
+    return _env_budget(MAX_WINDOW_VALUES_ENV, DEFAULT_MAX_WINDOW_VALUES, env)
+
+
+def zonal_value_budget(env: Optional[Mapping[str, str]] = None) -> int:
+    """Return the zonal value budget from ``GEO_RASTER_MAX_ZONAL_VALUES``.
+
+    Unset or blank means :data:`DEFAULT_MAX_ZONAL_VALUES`; anything that is not
+    a positive integer raises :class:`ValidationError` naming the variable.
+    """
+    return _env_budget(MAX_ZONAL_VALUES_ENV, DEFAULT_MAX_ZONAL_VALUES, env)
+
+
+def _env_budget(name: str, default: int, env: Optional[Mapping[str, str]]) -> int:
+    raw = ((env if env is not None else os.environ).get(name) or "").strip()
     if not raw:
-        return DEFAULT_MAX_WINDOW_VALUES
+        return default
     try:
         value = int(raw)
     except ValueError:
         raise ValidationError(
-            f"{MAX_WINDOW_VALUES_ENV} must be a positive integer (a number of "
-            f"values), got {raw!r}",
+            f"{name} must be a positive integer (a number of values), got {raw!r}",
             source=_SOURCE,
-            detail={"parameter": MAX_WINDOW_VALUES_ENV},
+            detail={"parameter": name},
         ) from None
     if value <= 0:
         raise ValidationError(
-            f"{MAX_WINDOW_VALUES_ENV} must be a positive integer, got {value}",
+            f"{name} must be a positive integer, got {value}",
             source=_SOURCE,
-            detail={"parameter": MAX_WINDOW_VALUES_ENV},
+            detail={"parameter": name},
         )
     return value
 
@@ -299,6 +320,16 @@ def window_value_budget(env: Optional[Mapping[str, str]] = None) -> int:
 def _resolve_budget(max_values: Optional[int]) -> int:
     if max_values is None:
         return window_value_budget()
+    return _check_max_values(max_values)
+
+
+def _resolve_zonal_budget(max_values: Optional[int]) -> int:
+    if max_values is None:
+        return zonal_value_budget()
+    return _check_max_values(max_values)
+
+
+def _check_max_values(max_values: object) -> int:
     if isinstance(max_values, bool) or not isinstance(max_values, int) or max_values <= 0:
         raise ValidationError(
             "max_values must be a positive integer",
