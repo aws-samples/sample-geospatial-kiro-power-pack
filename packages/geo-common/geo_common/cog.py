@@ -174,7 +174,16 @@ _TAG_SAMPLE_FORMAT = 339
 _TAG_MODEL_PIXEL_SCALE = 33550
 _TAG_MODEL_TIEPOINT = 33922
 _TAG_MODEL_TRANSFORMATION = 34264
+_TAG_GEO_KEY_DIRECTORY = 34735
 _TAG_GDAL_NODATA = 42113
+
+# GeoKeyDirectory key ids (GeoTIFF 1.0 / OGC 19-008) used to name the file's CRS.
+_GEOKEY_MODEL_TYPE = 1024  # GTModelTypeGeoKey: 1 projected, 2 geographic
+_GEOKEY_GEOGRAPHIC_TYPE = 2048  # GeographicTypeGeoKey: EPSG geographic CRS code
+_GEOKEY_PROJECTED_CS_TYPE = 3072  # ProjectedCSTypeGeoKey: EPSG projected CRS code
+_GEOKEY_USER_DEFINED = 32767
+_MODEL_TYPE_PROJECTED = 1
+_MODEL_TYPE_GEOGRAPHIC = 2
 
 _COMPRESSION_NONE = 1
 _COMPRESSION_LZW = 5  # TIFF LZW (used by USGS 3DEP COGs, among others)
@@ -190,8 +199,11 @@ class CogMetadata:
 
     Carries the grid geometry (image + tile dimensions), sample description
     (count, bit depth, sample format), tile index (offsets + byte counts),
-    optional nodata value, and optional georeferencing (a 6-element GDAL-style
-    geotransform) used to resolve a georeferenced window.
+    optional nodata value, optional georeferencing (a 6-element GDAL-style
+    geotransform) used to resolve a georeferenced window, and the CRS declared
+    in the GeoKeyDirectory: ``model_type`` (GTModelTypeGeoKey, 1 projected or
+    2 geographic) and ``epsg`` (the EPSG code, or ``None`` when the file
+    declares none or a user-defined CRS).
     """
 
     def __init__(
@@ -211,6 +223,8 @@ class CogMetadata:
         tile_byte_counts: List[int],
         nodata: Optional[float],
         geotransform: Optional[Tuple[float, float, float, float, float, float]],
+        epsg: Optional[int] = None,
+        model_type: Optional[int] = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -226,6 +240,13 @@ class CogMetadata:
         self.tile_byte_counts = tile_byte_counts
         self.nodata = nodata
         self.geotransform = geotransform
+        self.epsg = epsg
+        self.model_type = model_type
+
+    @property
+    def crs(self) -> Optional[str]:
+        """The declared CRS as ``"EPSG:<code>"``, or ``None`` when not declared."""
+        return None if self.epsg is None else f"EPSG:{self.epsg}"
 
     @property
     def tiles_across(self) -> int:
@@ -431,6 +452,7 @@ class CogReader:
 
         nodata = self._parse_nodata(tags.get(_TAG_GDAL_NODATA))
         geotransform = self._parse_geotransform(tags)
+        model_type, epsg = self._parse_geokeys(tags.get(_TAG_GEO_KEY_DIRECTORY))
 
         return CogMetadata(
             width=width,
@@ -447,7 +469,53 @@ class CogReader:
             tile_byte_counts=tile_byte_counts,
             nodata=nodata,
             geotransform=geotransform,
+            epsg=epsg,
+            model_type=model_type,
         )
+
+    @staticmethod
+    def _parse_geokeys(
+        raw: Optional[List[object]],
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Return ``(model_type, epsg)`` from a GeoKeyDirectory SHORT array.
+
+        The directory is a header ``[version, revision, minor, n_keys]``
+        followed by ``n_keys`` entries ``[key_id, tiff_tag_location, count,
+        value]``. Only inline entries (location 0) are used; the three keys
+        read are GTModelType, ProjectedCSType and GeographicType. The EPSG
+        code comes from ProjectedCSType for a projected model and from
+        GeographicType for a geographic one; an undefined (0) or
+        user-defined (32767) code yields ``None``. A missing or malformed
+        directory yields ``(None, None)`` and never raises.
+        """
+        if not raw or len(raw) < 4:
+            return None, None
+        try:
+            values = [int(v) for v in raw]  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None, None
+        n_keys = values[3]
+        if n_keys < 0 or len(values) < 4 + 4 * n_keys:
+            return None, None
+        keys: Dict[int, int] = {}
+        for k in range(n_keys):
+            key_id, location, count, value = values[4 + 4 * k : 8 + 4 * k]
+            if location == 0 and count == 1:
+                keys[key_id] = value
+        model_type = keys.get(_GEOKEY_MODEL_TYPE)
+        if model_type == _MODEL_TYPE_PROJECTED:
+            code = keys.get(_GEOKEY_PROJECTED_CS_TYPE)
+        elif model_type == _MODEL_TYPE_GEOGRAPHIC:
+            code = keys.get(_GEOKEY_GEOGRAPHIC_TYPE)
+        elif model_type is None:
+            code = keys.get(_GEOKEY_PROJECTED_CS_TYPE) or keys.get(
+                _GEOKEY_GEOGRAPHIC_TYPE
+            )
+        else:
+            code = None
+        if code is None or code <= 0 or code == _GEOKEY_USER_DEFINED:
+            code = None
+        return model_type, code
 
     @staticmethod
     def _parse_nodata(raw: Optional[List[object]]) -> Optional[float]:

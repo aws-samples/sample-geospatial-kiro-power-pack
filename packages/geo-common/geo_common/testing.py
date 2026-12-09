@@ -49,10 +49,23 @@ def build_cog(
     planar_config: int = 1,
     compression: str = "none",
     predictor: int = 1,
+    epsg: Optional[int] = None,
+    geographic: Optional[bool] = None,
+    header_only: bool = False,
 ) -> bytes:
     """Build a tiled GeoTIFF as bytes.
 
     ``bands`` is one flat row-major sequence (length ``width*height``) per band.
+
+    ``epsg`` writes a GeoKeyDirectory (tag 34735) declaring that EPSG code:
+    a geographic model (GeographicTypeGeoKey) when ``geographic`` is true,
+    which is the default for ``epsg=4326``, otherwise a projected model
+    (ProjectedCSTypeGeoKey).
+
+    ``header_only`` skips pixel encoding: every tile payload is a single
+    placeholder byte and ``bands`` only fixes the samples per pixel (so
+    ``bands=[[]]`` is allowed). The header and tile index stay valid, so a
+    large extent can be opened cheaply by tests that must never read a tile.
     """
     char, bits, sample_format = _DTYPE[dtype]
     byte_size = bits // 8
@@ -128,7 +141,10 @@ def build_cog(
         return maybe_compress(raw)
 
     tile_payloads: List[bytes] = []
-    if planar_config == 1:
+    if header_only:
+        planes = spp if planar_config == 2 else 1
+        tile_payloads = [b"\x00"] * (planes * tiles_across * tiles_down)
+    elif planar_config == 1:
         for tr in range(tiles_down):
             for tc in range(tiles_across):
                 vals: List[float] = []
@@ -186,6 +202,14 @@ def build_cog(
         origin_x, px_w, _r, origin_y, _c, px_h = geotransform
         tags.append((33550, 12, 3, arr(12, [px_w, abs(px_h), 0.0])))
         tags.append((33922, 12, 6, arr(12, [0.0, 0.0, 0.0, origin_x, origin_y, 0.0])))
+    if epsg is not None:
+        is_geographic = (epsg == 4326) if geographic is None else geographic
+        model_type = 2 if is_geographic else 1
+        crs_key = 2048 if is_geographic else 3072
+        # GeoKeyDirectory: header [version, revision, minor, n_keys], then
+        # [key_id, location (0 = inline), count, value] per key, sorted by id.
+        geokeys = [1, 1, 0, 3, 1024, 0, 1, model_type, 1025, 0, 1, 1, crs_key, 0, 1, epsg]
+        tags.append((34735, 3, len(geokeys), arr(3, geokeys)))
     if nodata is not None:
         text = f"{nodata}".encode("ascii") + b"\x00"
         tags.append((42113, 2, len(text), text))
