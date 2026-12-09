@@ -53,7 +53,7 @@ class GeoOpsServer(BaseGeoServer):
 
     pillar = "B"
     server_name = "geo-ops"
-    version = "0.3.0"
+    version = "0.4.0"
 
     #: The native capabilities ``geo-ops`` implements itself (PyProj/Shapely).
     #: Each is an open-tier catalog entry provided by ``geo-ops`` (Req 2.1).
@@ -86,10 +86,15 @@ class GeoOpsServer(BaseGeoServer):
     ) -> GeoJSONGeometry:
         """Reproject ``geometry`` from ``src_crs`` to ``dst_crs`` (Req 8.1).
 
+        ``src_crs`` and ``dst_crs`` are CRS authority codes: ``EPSG:<number>``,
+        ``ESRI:<number>`` or an OGC code such as ``OGC:CRS84`` (for example
+        ``"EPSG:4326"``). PROJ strings, WKT and PROJJSON are not accepted.
+
         Returns a new geometry with every coordinate reprojected. A round-trip
         to a target CRS and back reproduces the original within the documented
-        tolerance (Req 15.2; design Property 1). An unknown CRS or malformed
-        coordinates raise a taxonomy ``ValidationError``.
+        tolerance (Req 15.2; design Property 1). A CRS in another form, an
+        unknown code or malformed coordinates raise a taxonomy
+        ``ValidationError``.
 
         For a high-vertex geometry, ``simplify`` it first and reproject the
         reduced result — transforming thousands of vertices you are about to
