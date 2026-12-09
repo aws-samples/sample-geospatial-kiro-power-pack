@@ -12,8 +12,11 @@ the repository root:
 
 ```sh
 cd workshop/exercises/09-capstone-app
-python -m http.server 8080
+python -m http.server --bind 127.0.0.1 8080
 ```
+
+`--bind 127.0.0.1` keeps the folder off the network: only this machine can
+reach the server.
 
 Then browse to `http://localhost:8080/app_template/`. The map centers on Denver
 and loads the two GeoJSON layers. Any free port works in place of 8080.

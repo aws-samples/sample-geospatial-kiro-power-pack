@@ -136,7 +136,7 @@ Per-server credential keys are in the Credentials reference below.
 | 8 | `geo-ops` | B | Open | 7 | CRS transforms, geometry validation/ops, spatial join, overlay, buffer, convex hull, simplify (shape-preserving vertex reduction) (PyProj, Shapely/GEOS, GeoPandas) |
 | 9 | `geo-formats` | B | Open | 3 | COG / GeoParquet conversion + validation; `to_geoparquet` `src` takes inline GeoJSON **or** a path/href (local, or `s3://`/`https://` via the `[remote]` extra) so large vectors are referenced by location, not pasted inline |
 | 10 | `geo-query` | B | Open | 1 | ad-hoc, in-process spatial SQL via DuckDB Spatial (open default, opt-in `[duckdb]` extra) / Amazon Athena over S3 (bring-your-own AWS creds; Athena also requires `ATHENA_S3_STAGING_DIR`) — for warehouse-scale SQL see `geo-warehouse` |
-| 11 | `geo-raster` | B | Open | 4 | windowed COG reads (uncompressed/DEFLATE/LZW; int + float, incl. floating-point predictor) + band math (NDVI/NDWI/NBR), including band math across separate single-band files (`assets`), with a value budget on pixel reads; zonal statistics over vector zones; zonal band math (per-pixel index across separate single-band COGs, reduced per zone); an optional `crs` for windows and zones. Pure-Python by default; `geo-raster[fast]` adds a numpy-accelerated zonal engine |
+| 11 | `geo-raster` | B | Open | 4 | windowed COG reads (uncompressed/DEFLATE/LZW; int + float, incl. floating-point predictor) + band math (NDVI/NDWI/NBR), including band math across separate single-band files (`assets`), with a value budget on pixel reads; zonal statistics over vector zones; zonal band math (per-pixel index across separate single-band COGs, reduced per zone); an optional `crs` for windows and zones. Pure-Python by default; geo-raster's `fast` extra (`./packages/geo-raster[fast]`) adds a numpy-accelerated zonal engine |
 | 12 | `geo-pointcloud` | B | Open | 2 | point-cloud read/write. Real Cloud-Optimized Point Cloud / LAZ read (octree-windowed) via `laspy`+`lazrs` (`[copc]` extra — light, no native GDAL/PDAL; remote `s3://`/`https://` via `[remote]`); standards-compliant COPC write via PDAL (`[pdal]` extra). With no extra, falls back to a portable, lossless local container (explicitly **not** interoperable COPC) |
 | 13 | `geo-index` | B | Open | 1 | H3 (0-15) and S2 (0-30) spatial indexing |
 | 14 | `geo-3d` | B | Open | 4 | inspect 3D Tiles + glTF/GLB; tile point clouds → 3D Tiles `.pnts` (optional octree LOD); mesh DEM grids → glTF/GLB terrain (with normals) |
@@ -339,6 +339,8 @@ credentials. Notable keys:
 | `aws-geo-compute` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | Optional (enforced at job submit/status) |
 
 Secret values never appear in any status report, error, or log.
+
+**Operator limits.** `geo-raster`, `geo-stac` and `geo-formats` refuse to fetch from loopback, link-local (including instance metadata), private and reserved addresses, checked against the address actually connected to, unless the host is listed in `GEO_ALLOW_PRIVATE_HOSTS` (comma-separated hostnames, IPs or CIDR ranges; default empty; list `localhost` for local testing). `GEO_RASTER_MAX_ZONAL_VALUES` (default 16,777,216) bounds each asset's window in `zonal_statistics`/`zonal_band_math`, `GEO_STAC_MAX_RESPONSE_BYTES` (default 33,554,432) bounds each STAC response body, and `GEO_FORMATS_MAX_DOWNLOAD_BYTES` (default 536,870,912) bounds each `validate_format` download. `geo-formats` `validate_format` reads `s3://` hrefs anonymously unless `GEO_FORMATS_USE_AWS_CREDENTIALS=true`.
 
 ---
 

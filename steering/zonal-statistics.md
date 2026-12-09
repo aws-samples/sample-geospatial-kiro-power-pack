@@ -105,7 +105,7 @@ when the triggering file no longer matches.
 - Validate inputs first: a malformed raster/zone geometry must yield an
   `Error_Taxonomy` validation error with no partial output.
 - Performance: the default engine is pure-Python (dependency-light). Installing
-  the optional `geo-raster[fast]` extra enables a numpy-accelerated zonal engine
+  geo-raster's optional `fast` extra (`./packages/geo-raster[fast]`) enables a numpy-accelerated zonal engine
   (same results, verified by a differential test) that is markedly faster on
   larger windows and many-zone requests — worthwhile for interactive and
   mid-size work.

@@ -49,8 +49,8 @@ non-zero change). Then call the tools with `model="MyModel"`.
 - **Local, in-process** (this example) — `GEO_FM_EMBED_LOCAL_CALLABLE`. Best for
   small/interactive workflows; the pack ships no weights, you bring the model.
 - **Remote endpoint** — `GEO_FM_EMBED_ENDPOINT_URL` (generic HTTPS) or
-  `GEO_FM_SAGEMAKER_ENDPOINT` (AWS SageMaker; `geo-foundation-models[remote]`
-  extra) for offload/scale. Your endpoint receives the **same payload** and
+  `GEO_FM_SAGEMAKER_ENDPOINT` (AWS SageMaker; `remote` extra,
+  `./packages/geo-foundation-models[remote]`) for offload/scale. Your endpoint receives the **same payload** and
   returns `{"vector": [...]}`, so one implementation serves both — a local
   function and an HTTP handler are interchangeable.
 

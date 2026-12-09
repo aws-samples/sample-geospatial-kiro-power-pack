@@ -264,6 +264,9 @@ pip install -e ./packages/geo-formats \
 > window on a projected file is a validation error. `read_window` and
 > `band_math` return at most 262,144 values per call by default
 > (`GEO_RASTER_MAX_WINDOW_VALUES`); P30 and P31 are far below that.
+> `zonal_statistics` and `zonal_band_math` have their own budget: each asset's
+> union window over all zones in a call holds at most 16,777,216 values by
+> default (`GEO_RASTER_MAX_ZONAL_VALUES`, about 41 x 41 km at 10 m).
 > `read_window`/`band_math`/`zonal_band_math` issue real HTTP range requests — a
 > transient blip is an availability error.
 

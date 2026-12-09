@@ -37,7 +37,10 @@ datasets that may live in different reference systems.
      `zonal_statistics`/`zonal_band_math`, name the CRS of your box or zones
      (for example `"EPSG:4326"`), and the tool transforms them to the
      raster's CRS. Without `crs` they must already be in the raster's CRS;
-     there is no EPSG:4326 default. geo-foundation-models windows
+     there is no EPSG:4326 default. geo-raster's `crs` and `geo-ops`
+     `transform_crs` take authority codes only (`EPSG:<n>`, `ESRI:<n>`,
+     `OGC:CRS84`) and reject PROJ strings, WKT and PROJJSON with a
+     validation error. geo-foundation-models windows
      (`embed_asset`, `embed_assets`, `detect_change_from_assets`,
      `change_map`) have no `crs`, so convert lon/lat boxes with `geo-ops`
      `transform_crs` first.

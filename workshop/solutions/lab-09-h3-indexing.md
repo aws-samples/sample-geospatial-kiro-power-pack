@@ -2,7 +2,7 @@
 
 Server: `geo-index` · Starter data: `exercises/06-h3-indexing/sample_points.csv` (10,000 points clustered around downtown, City Park, the airport, Washington Park, and Central Park)
 
-H3 cell IDs are deterministic; counts depend on the point set. `geo-index` has one tool, `index_cell(lon, lat, scheme, resolution)`, which returns the cell id of one point. Neighbors, k-rings and aggregation aren't `geo-index` tools: Kiro computes them in code (for example with the `h3` Python package: `pip install h3`), or indexes each point with `index_cell` and groups the results.
+H3 cell IDs are deterministic; counts depend on the point set. `geo-index` has one tool, `index_cell(lon, lat, scheme, resolution)`, which returns the cell id of one point. Neighbors, k-rings and aggregation aren't `geo-index` tools: Kiro computes them in code (for example with the `h3` Python package, which geo-index already installs because it requires `h3>=4`; in another environment, `pip install "h3>=4"`), or indexes each point with `index_cell` and groups the results.
 
 ## Exercise 1 — Index a single point
 

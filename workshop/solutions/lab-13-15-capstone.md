@@ -54,7 +54,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"For each monthly Sentinel-2 scene: 1) Calculate NDVI, 2) Aggregate to H3 resolution 9, 3) Calculate mean NDVI per H3 cell. Store the results as a time series."*
 
-**Tools:** `geo-index` `index_cell` (H3 res 9 ids) and code that builds each cell's hexagon polygon (`h3.cell_to_boundary`; `geo-index` has no cell-to-polygon tool) → `geo-raster` `zonal_band_math(assets={"B08": <nir href>, "B04": <red href>}, expression="(B08 - B04) / (B08 + B04)", zones=<hexagons>, crs="EPSG:4326", stats=["mean"])` per scene. The zonal tools compute NDVI and the per-cell mean in one call and have no value budget; the 262,144-value budget applies only to `band_math` and `read_window`. Thousands of hexagons make a large inline payload, so send them in batches. Hexagons outside a scene come back `no_data`.
+**Tools:** `geo-index` `index_cell` (H3 res 9 ids) and code that builds each cell's hexagon polygon (`h3.cell_to_boundary`; `geo-index` has no cell-to-polygon tool) → `geo-raster` `zonal_band_math(assets={"B08": <nir href>, "B04": <red href>}, expression="(B08 - B04) / (B08 + B04)", zones=<hexagons>, crs="EPSG:4326", stats=["mean"])` per scene. The zonal tools compute NDVI and the per-cell mean in one call and have their own value budget: each asset's union window (the box around all zones in a call) may hold at most 16,777,216 values, about 41 x 41 km at 10 m, set by `GEO_RASTER_MAX_ZONAL_VALUES`. The 262,144-value budget (`GEO_RASTER_MAX_WINDOW_VALUES`) applies to `band_math` and `read_window`. Thousands of hexagons make a large inline payload, so send them in spatially compact batches (neighboring hexagons together), which also keeps each union window inside the zonal budget. Hexagons outside a scene come back `no_data`.
 
 **Expected output:** a `(h3_cell_id, month, mean_ndvi)` time-series table — the app's core dataset.
 
@@ -70,7 +70,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"Load the processed data into DuckDB using geo-query. Create tables for: 1) ndvi_monthly (h3_cell, month, mean_ndvi), 2) change_alerts (h3_cell, month, magnitude, alert_type), 3) zone_summary (zone_name, avg_ndvi, trend_direction)"*
 
-**Tool:** `geo-query` → `spatial_sql(query, engine="duckdb", sources=...)`. DuckDB is the optional `geo-query[duckdb]` extra. Each call opens a fresh in-memory DuckDB and closes it, so tables created in one call are gone in the next. Either create and query the tables in the same call, or have the generated app write its own store (a DuckDB database file, or GeoParquet files via `geo-formats` `to_geoparquet`) and query those files with `spatial_sql(..., sources={"ndvi_monthly": "<path>.parquet"})`.
+**Tool:** `geo-query` → `spatial_sql(query, engine="duckdb", sources=...)`. DuckDB is geo-query's optional `duckdb` extra: from the repository root, `uv pip install -e "./packages/geo-query[duckdb]"`. Each call opens a fresh in-memory DuckDB and closes it, so tables created in one call are gone in the next. Either create and query the tables in the same call, or have the generated app write its own store (a DuckDB database file, or GeoParquet files via `geo-formats` `to_geoparquet`) and query those files with `spatial_sql(..., sources={"ndvi_monthly": "<path>.parquet"})`.
 
 **Expected output:** the three datasets (`ndvi_monthly`, `change_alerts`, `zone_summary`) in the app's own DuckDB file or GeoParquet files, queryable with SQL.
 

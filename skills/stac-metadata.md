@@ -59,6 +59,9 @@ and one or more **Assets**. An **Asset** is a pointer (href) to actual data
   at most 1,000). A full Earth Search item is about 21 KB, so for large result
   sets pass **`summary=true`** with **`assets=[...]`** (for example
   `["red", "nir"]`) to get compact items with only the hrefs you need.
+  Paging follows `next` links only on the catalog's own scheme, host and
+  port; a cross-host `next` link is an error that names both hosts. A catalog
+  that keeps returning `next` links past `limit` also stops with an error.
 - A catalog rejection (HTTP 4xx, for example a timestamp without a time zone)
   is an error, not an empty result; fix the request rather than treating it as
   "no data".
