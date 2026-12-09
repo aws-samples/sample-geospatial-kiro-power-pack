@@ -3,7 +3,8 @@
 Wires the zonal-statistics engine (:mod:`geo_raster.zonal`) and the windowed COG
 read/band-math engine (:mod:`geo_raster.window_reader`) into the shared
 :class:`~geo_common.server.BaseGeoServer` contract and exposes
-``zonal_statistics``, ``read_window``, and ``band_math`` as MCP tools
+``zonal_statistics``, ``read_window``, ``band_math`` and ``zonal_band_math``
+as MCP tools
 (Requirements 7.2, 7.12, 8.7, 8.8, 12.1, 12.6). It registers the server's
 Resource Catalog entries and the optional AWS credential specs, and maps any
 failure reaching a wrapped source onto the shared ``Error_Taxonomy``
@@ -17,7 +18,7 @@ work without them, while private buckets can supply them
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Union
 
 from geo_common.errors import GeoError
 from geo_common.http import HttpClient
@@ -32,8 +33,9 @@ from geo_common.server import BaseGeoServer
 from geo_raster.cog import ByteRangeReader
 from geo_raster.models import FeatureCollection, ZoneStat
 from geo_raster.reader import DEFAULT_S3_REGION
-from geo_raster.window_models import RasterArray
+from geo_raster.window_models import GeoWindow, PixelWindow, RasterArray
 from geo_raster.window_reader import (
+    _resolve_budget,
     band_math as _band_math,
     read_window as _read_window,
 )
@@ -53,9 +55,12 @@ class GeoRasterServer(BaseGeoServer):
     indication for zones with no overlapping cells, Requirements 8.7/8.8),
     ``read_window`` (return only the pixels inside a requested COG window via S3
     byte ranges, Requirements 7.2/12.1), ``band_math`` (NDVI/NDWI/NBR-style
-    expressions over a windowed read), and ``zonal_band_math`` (a per-pixel
-    band-math index across separate single-band COGs reduced to per-zone
-    statistics). All outbound reads share the inherited
+    expressions over a window of one multi-band COG or of separate single-band
+    COGs), and ``zonal_band_math`` (a per-pixel band-math index across separate
+    single-band COGs reduced to per-zone statistics). ``read_window`` and
+    ``band_math`` responses are bounded by a value budget
+    (``max_window_values``, from ``GEO_RASTER_MAX_WINDOW_VALUES`` by default).
+    All outbound reads share the inherited
     :class:`HttpClient`, so they inherit retry/backoff and the 30-second
     per-request timeout; an S3 read failure after those retries aborts with
     local storage unchanged (Requirement 12.6).
@@ -63,7 +68,7 @@ class GeoRasterServer(BaseGeoServer):
 
     pillar = "B"
     server_name = "geo-raster"
-    version = "0.3.0"
+    version = "0.4.0"
 
     #: Both AWS keys are Optional: public raster buckets work without them
     #: (bundle-manifest.json ``geo-raster`` credential block).
@@ -85,7 +90,11 @@ class GeoRasterServer(BaseGeoServer):
         *,
         http: Optional[HttpClient] = None,
         region: str = DEFAULT_S3_REGION,
+        max_window_values: Optional[int] = None,
     ) -> None:
+        # Resolved first, so a malformed GEO_RASTER_MAX_WINDOW_VALUES fails the
+        # server at startup with a ValidationError naming the variable.
+        self.max_window_values = _resolve_budget(max_window_values)
         super().__init__(http=http)
         self.region = region
         self.register_tool("zonal_statistics", self.zonal_statistics)
@@ -131,9 +140,12 @@ class GeoRasterServer(BaseGeoServer):
                 name="band_math",
                 pillar=self.pillar,
                 capability_description=(
-                    "Evaluate NDVI/NDWI/NBR-style band-math expressions over a "
-                    "windowed Cloud-Optimized GeoTIFF read, fetching only the "
-                    "referenced bands and overlapping tiles."
+                    "Evaluate NDVI/NDWI/NBR-style band-math expressions per pixel "
+                    "over a window of one multi-band Cloud-Optimized GeoTIFF "
+                    "(asset_href, B<n> = band n) or of separate single-band COGs "
+                    "bound to tokens (assets, e.g. Sentinel-2 B08 + B04 or B11 + "
+                    "B8A), fetching only the overlapping tiles. Window boxes may "
+                    "name their crs; the response is capped by a value budget."
                 ),
                 openness_tier=OpennessTier.OPEN,
                 provider_server=self.server_name,
@@ -147,8 +159,9 @@ class GeoRasterServer(BaseGeoServer):
                     "across multiple single-band COGs bound to B<n> tokens, then "
                     "reduce it to per-zone statistics (min/max/mean/sum/count/"
                     "population standard deviation) over vector zones in one "
-                    "call. Bridges indices whose bands "
-                    "live in separate assets (e.g. Sentinel-2 B08 + B04)."
+                    "call; zones may name their crs (e.g. EPSG:4326). Bridges "
+                    "indices whose bands live in separate assets (e.g. "
+                    "Sentinel-2 B08 + B04)."
                 ),
                 openness_tier=OpennessTier.OPEN,
                 provider_server=self.server_name,
@@ -172,14 +185,21 @@ class GeoRasterServer(BaseGeoServer):
         stats: Optional[Sequence[str]] = None,
         band: int = 1,
         reader: Optional[ByteRangeReader] = None,
+        crs: Optional[str] = None,
     ) -> List[ZoneStat]:
         """Return per-zone statistics (Requirements 8.7, 8.8).
 
-        ``zones`` is inline GeoJSON, so a very high-vertex perimeter can make
-        this call slow or fail on the request payload alone — independent of the
-        (often small) raster window. Reduce the geometry first with
-        ``geo-ops.simplify`` (shape-preserving) → ``convex_hull`` → bbox, and
-        reproject the reduced geometry into the raster CRS.
+        ``zones`` is inline GeoJSON in the raster's CRS (UTM metres for
+        Sentinel-2) unless ``crs`` names the zones' CRS, e.g. ``"EPSG:4326"``
+        for lon/lat GeoJSON; the zones are then transformed to the raster's CRS.
+        There is no default CRS. When every zone is ``no_data`` because lon/lat
+        zones were passed to a projected raster without ``crs``, each result
+        carries a ``hint`` naming the raster's CRS and the fix.
+
+        A very high-vertex perimeter can make this call slow or fail on the
+        request payload alone — independent of the (often small) raster window.
+        Reduce the geometry first with ``geo-ops.simplify`` (shape-preserving)
+        → ``convex_hull`` → bbox.
 
         Validation errors for malformed stats/zones (Requirement 8.10
         validation surface) propagate unchanged, as does the ``network`` error
@@ -196,6 +216,7 @@ class GeoRasterServer(BaseGeoServer):
                 http=self.http,
                 region=self.region,
                 reader=reader,
+                crs=crs,
             )
         except GeoError:
             raise
@@ -206,10 +227,25 @@ class GeoRasterServer(BaseGeoServer):
         self,
         *,
         asset_href: str,
-        window,
+        window: Union[PixelWindow, GeoWindow],
         bands: Optional[Sequence[int]] = None,
     ) -> RasterArray:
-        """Return only the pixels inside ``window`` (Requirements 7.2, 12.1).
+        """Return only the pixels inside ``window`` of one COG (Reqs 7.2, 12.1).
+
+        ``window`` is a pixel window ``{"col_off", "row_off", "width",
+        "height"}`` or a geo window ``{"bbox": [min_x, min_y, max_x, max_y]}``.
+        A geo window's ``bbox`` is in the file's CRS (UTM metres for
+        Sentinel-2) unless the window also gives ``crs``, e.g.
+        ``{"bbox": [-104.95, 39.7, -104.949, 39.701], "crs": "EPSG:4326"}``;
+        the box is then transformed to the file's CRS. There is no default CRS:
+        a lon/lat box without ``crs`` on a projected file is rejected with an
+        error naming the file's CRS.
+
+        The response is bounded: width x height x bands returned (every band
+        when ``bands`` is omitted) may be at most 262,144 values by default, set
+        by the ``GEO_RASTER_MAX_WINDOW_VALUES`` environment variable. A larger
+        window is rejected before any pixel is read. For statistics over an
+        area, use ``zonal_statistics`` or ``zonal_band_math`` instead.
 
         Validation errors for a malformed href/window/band list (Requirement
         7.12) propagate unchanged; any other failure reaching the wrapped source
@@ -222,6 +258,7 @@ class GeoRasterServer(BaseGeoServer):
                 bands=bands,
                 http=self.http,
                 region=self.region,
+                max_values=self.max_window_values,
             )
         except GeoError:
             raise
@@ -231,11 +268,39 @@ class GeoRasterServer(BaseGeoServer):
     async def band_math(
         self,
         *,
-        asset_href: str,
         expression: str,
-        window,
+        window: Union[PixelWindow, GeoWindow],
+        asset_href: Optional[str] = None,
+        assets: Optional[Dict[str, str]] = None,
     ) -> RasterArray:
-        """Evaluate ``expression`` over a windowed read of ``asset_href``.
+        """Evaluate a band-math ``expression`` per pixel over a window.
+
+        Bind the bands with exactly one of:
+
+        * ``asset_href``: one multi-band file. ``B<n>`` is band n of that file
+          (``B1`` is its first band).
+        * ``assets``: one single-band file per token, e.g.
+          ``{"B08": ".../B08.tif", "B04": ".../B04.tif"}`` for Sentinel-2 on
+          Earth Search, where every band is its own file. A token is ``B<n>``
+          or ``B<n><letter>`` (e.g. ``B8A``) and reads the first band of its
+          file. The files must share one pixel grid over the window; there is
+          no resampling. For Sentinel-2 SWIR indices pair the 20 m bands (B8A
+          with B11 or B12), not the 10 m B08.
+
+        NDVI is ``(B08 - B04) / (B08 + B04)``. The result is one float64 band;
+        masked pixels (nodata inputs, a zero denominator) are NaN, or the
+        file's nodata value with ``asset_href``.
+
+        ``window`` follows ``read_window``: a pixel window, or a geo window
+        whose ``bbox`` is in the file's CRS unless the window gives ``crs``
+        (then it is transformed; there is no default CRS, and a lon/lat box
+        without ``crs`` on a projected file is rejected with the fix).
+
+        The output is bounded: width x height may be at most 262,144 values by
+        default, set by the ``GEO_RASTER_MAX_WINDOW_VALUES`` environment
+        variable; a larger window is rejected before any pixel is read. For
+        statistics over an area, use ``zonal_band_math`` (or
+        ``zonal_statistics``) instead.
 
         Validation errors (Requirement 7.12) propagate unchanged; any other
         failure is mapped onto the shared ``Error_Taxonomy`` (Requirement 11.2).
@@ -243,10 +308,12 @@ class GeoRasterServer(BaseGeoServer):
         try:
             return await _band_math(
                 asset_href=asset_href,
+                assets=assets,
                 expression=expression,
                 window=window,
                 http=self.http,
                 region=self.region,
+                max_values=self.max_window_values,
             )
         except GeoError:
             raise
@@ -260,17 +327,26 @@ class GeoRasterServer(BaseGeoServer):
         expression: str,
         zones: FeatureCollection,
         stats: Optional[Sequence[str]] = None,
+        crs: Optional[str] = None,
     ) -> List[ZoneStat]:
         """Per-pixel multi-asset band-math index reduced to zonal statistics.
 
-        Binds each ``B<n>`` token in ``expression`` to its own single-band COG
-        in ``assets`` (e.g. ``{"B08": ".../B08.tif", "B04": ".../B04.tif"}``),
-        computes the index per pixel over the union window of ``zones``, and
-        returns per-zone ``min``/``max``/``mean``/``sum``/``count`` — a true
-        per-pixel distribution, not a ratio of means. Zones must already be in
-        the assets' CRS. As with ``zonal_statistics``, ``zones`` is inline
-        GeoJSON: reduce a high-vertex perimeter with ``geo-ops.simplify`` →
-        ``convex_hull`` → bbox before calling so the payload stays small.
+        Binds each token in ``expression`` to its own single-band COG in
+        ``assets`` (e.g. ``{"B08": ".../B08.tif", "B04": ".../B04.tif"}``; a
+        token is ``B<n>`` or ``B<n><letter>`` such as ``B8A``), computes the
+        index per pixel over the union window of ``zones``, and returns per-zone
+        ``min``/``max``/``mean``/``sum``/``count`` — a true per-pixel
+        distribution, not a ratio of means. The files must share one pixel
+        grid; there is no resampling, so for Sentinel-2 SWIR indices pair the
+        20 m bands (B8A with B11 or B12), not the 10 m B08.
+
+        Zones are in the assets' CRS unless ``crs`` names theirs (e.g.
+        ``"EPSG:4326"``); they are then transformed. There is no default CRS.
+        When every zone is ``no_data`` because lon/lat zones were passed to
+        projected assets without ``crs``, each result carries a ``hint``. As
+        with ``zonal_statistics``, ``zones`` is inline GeoJSON: reduce a
+        high-vertex perimeter with ``geo-ops.simplify`` → ``convex_hull`` →
+        bbox before calling so the payload stays small.
         Validation errors (Requirement 7.12) propagate
         unchanged; any other failure is mapped onto the shared ``Error_Taxonomy``
         (Requirement 11.2).
@@ -283,6 +359,7 @@ class GeoRasterServer(BaseGeoServer):
                 stats=stats,
                 http=self.http,
                 region=self.region,
+                crs=crs,
             )
         except GeoError:
             raise
