@@ -20,7 +20,11 @@ Behavior contract (design.md "Pillar A — Data Connectors"):
   reached, or there is no next link. Earth Search returns a next link even on
   its last page, so the short-page rule is what stops a one-page search after
   one request. One large page fails on Earth Search (HTTP 502 above about 267
-  Sentinel-2 items), which is why the page size is bounded.
+  Sentinel-2 items), which is why the page size is bounded. Paging also stops
+  on a page that adds no items or on a next request already sent; a next link
+  to another scheme, host or port, or more than ``ceil(limit / page) + 2``
+  pages, raises :class:`~geo_common.errors.UpstreamError` instead of returning
+  a partial list.
 * It validates every user-supplied parameter *before* any network call and
   raises a :class:`~geo_common.errors.ValidationError` (taxonomy
   ``validation``) naming the invalid parameter for a malformed bounding box, an
@@ -45,11 +49,13 @@ union syntax is therefore evaluated lazily where written in annotations.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
+import httpx
 from pydantic import BaseModel, Field
 
 from geo_common.errors import (
@@ -74,6 +80,7 @@ __all__ = [
     "DEFAULT_STAC_API_URL",
     "MAX_ITEMS",
     "MAX_COLLECTIONS",
+    "MAX_COLLECTION_PAGES",
     "DEFAULT_LIMIT",
     "PAGE_SIZE_MAX",
 ]
@@ -130,6 +137,13 @@ KNOWN_STAC_ENDPOINTS: Dict[str, str] = {
     "copernicus": "https://catalogue.dataspace.copernicus.eu/stac",
     "usgs": "https://landsatlook.usgs.gov/stac-server",
 }
+
+#: Hosts of :data:`KNOWN_STAC_ENDPOINTS`. :func:`list_collections` quotes a
+#: catalog's 4xx error text only when the page came from one of these hosts.
+_KNOWN_CATALOG_HOSTS = frozenset(httpx.URL(u).host for u in KNOWN_STAC_ENDPOINTS.values())
+
+#: Most pages :func:`list_collections` fetches in one call.
+MAX_COLLECTION_PAGES: int = 50
 
 #: The secret-free source identifier used on errors raised from this module.
 _SOURCE = "geo-stac"
@@ -209,10 +223,12 @@ async def stac_search(
     Results are paged: each request asks for at most ``page_size`` items and
     the search follows the catalog's ``rel="next"`` link until ``limit`` items
     are collected, a page returns fewer items than it requested,
-    ``numberMatched`` (or ``context.matched``) is reached, or there is no next
-    link. A POST next link is followed with its ``body`` as given
-    (``merge: false``) or merged into the current body (``merge: true``); a
-    next link without a method is followed with GET.
+    ``numberMatched`` (or ``context.matched``) is reached, a page adds no
+    items, the next request was already sent, or there is no next link. A POST
+    next link is followed with its ``body`` as given (``merge: false``) or
+    merged into the current body (``merge: true``); a next link without a
+    method is followed with GET. Next links are resolved against the page URL
+    and followed only on the catalog's own scheme, host and port.
 
     Parameters
     ----------
@@ -275,7 +291,10 @@ async def stac_search(
         When the catalog answers HTTP 404.
     UpstreamError
         When the catalog answers any other HTTP 4xx (401, 403, 429 and 5xx are
-        raised by the shared client).
+        raised by the shared client); when a next link points to another
+        scheme, host or port (the message names both origins); or when the
+        catalog still returns next links after ``ceil(limit / page_size) + 2``
+        pages. No partial list is returned in these cases.
     """
     # --- Validate inputs before any network call (Requirement 7.12) ---------
     validated_bbox = _validate_bbox(bbox)
@@ -305,6 +324,11 @@ async def stac_search(
     method = "POST"
     url = _search_url(api_url)
     request_body: Optional[Dict[str, Any]] = body
+    catalog_origin = _origin(url)
+    catalog_label = _origin_label(catalog_origin)
+    max_pages = math.ceil(effective_limit / page_limit) + 2
+    sent: Set[Tuple[str, str, str]] = set()
+    pages = 0
 
     items: List[StacItem] = []
     seen_features = 0
@@ -312,6 +336,8 @@ async def stac_search(
     client = http if http is not None else HttpClient()
     try:
         while True:
+            sent.add(_request_key(method, url, request_body))
+            pages += 1
             if method == "POST":
                 response = await client.post(url, json=request_body)
             else:
@@ -324,6 +350,7 @@ async def stac_search(
                 features = []
             seen_features += len(features)
 
+            before = len(items)
             for feature in features:
                 if len(items) >= effective_limit:
                     break
@@ -333,6 +360,10 @@ async def stac_search(
 
             if len(items) >= effective_limit or not features:
                 break
+            if len(items) == before:
+                # A page that adds no items (e.g. features without ids) ends
+                # the search instead of paging on.
+                break
             requested = _requested_page_limit(method, url, request_body)
             if requested is not None and len(features) < requested:
                 break
@@ -340,9 +371,43 @@ async def stac_search(
             if matched is not None and seen_features >= matched:
                 break
             following = _next_request(payload, current_body=request_body)
-            if following is None or following == (method, url, request_body):
+            if following is None:
                 break
-            method, url, request_body = following
+            next_method, href, next_body = following
+            try:
+                next_url = str(httpx.URL(url).join(href))
+                next_origin = _origin(next_url)
+            except (httpx.InvalidURL, ValueError, TypeError) as exc:
+                raise UpstreamError(
+                    "%s returned a malformed next link, so the search stopped "
+                    "after %d of %d items" % (catalog_label, len(items), effective_limit),
+                    source=catalog_origin[1],
+                    detail={"catalog_origin": catalog_label, "items_collected": len(items)},
+                ) from exc
+            if next_origin != catalog_origin:
+                next_label = _origin_label(next_origin)
+                raise UpstreamError(
+                    f"{catalog_label} returned a next link to {next_label}; geo-stac "
+                    "follows next links only on the catalog's own scheme, host and "
+                    f"port, so the search stopped after {len(items)} of "
+                    f"{effective_limit} items",
+                    source=catalog_origin[1],
+                    detail={
+                        "catalog_origin": catalog_label,
+                        "next_origin": next_label,
+                        "items_collected": len(items),
+                    },
+                )
+            if _request_key(next_method, next_url, next_body) in sent:
+                break
+            if pages >= max_pages:
+                raise UpstreamError(
+                    f"{catalog_label} kept returning next links: paging stopped "
+                    f"after {pages} pages with {len(items)} of {effective_limit} items",
+                    source=catalog_origin[1],
+                    detail={"pages": pages, "items_collected": len(items)},
+                )
+            method, url, request_body = next_method, next_url, next_body
     finally:
         if owns_client:
             await client.aclose()
@@ -355,6 +420,37 @@ async def stac_search(
             for item in items
         ]
     return list(items)
+
+
+def _origin(url: str) -> Tuple[str, str, int]:
+    """``(scheme, host, port)`` of ``url``; the port defaults to 443/80."""
+    parsed = httpx.URL(url)
+    scheme = parsed.scheme.lower()
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, parsed.host.lower(), port
+
+
+def _origin_label(origin: Tuple[str, str, int]) -> str:
+    """``scheme://host``, plus ``:port`` when it is not the scheme's default."""
+    scheme, host, port = origin
+    shown = "[%s]" % host if ":" in host else host
+    default = 443 if scheme == "https" else 80
+    if port == default:
+        return "%s://%s" % (scheme, shown)
+    return "%s://%s:%d" % (scheme, shown, port)
+
+
+def _request_key(
+    method: str, url: str, body: Optional[Dict[str, Any]]
+) -> Tuple[str, str, str]:
+    """A hashable identity of a page request: method, URL and canonical body."""
+    if body is None:
+        canonical = ""
+    else:
+        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return method, url, canonical
 
 
 def _next_request(
@@ -532,7 +628,11 @@ def _extract_tile(item: "StacItem") -> Optional[str]:
         band = props.get("%s:latitude_band" % prefix)
         square = props.get("%s:grid_square" % prefix)
         if zone is not None and band and square:
-            token = "%02d%s%s" % (int(zone), str(band), str(square))
+            try:
+                token = "%02d%s%s" % (int(zone), str(band), str(square))
+            except (ValueError, TypeError, OverflowError):
+                # A malformed upstream zone ("x", NaN, inf, a list) is skipped.
+                continue
             if _MGRS_RE.fullmatch(token):
                 return token
     match = _MGRS_RE.search(item.id or "")
@@ -787,7 +887,11 @@ async def list_collections(
     -------
     CollectionList
         The catalog's collection summaries (id/title/description/extent),
-        filtered by ``query`` and capped at ``limit``.
+        filtered by ``query`` and capped at ``limit``. Paging stops on an
+        empty page or a next URL already fetched, and after
+        :data:`MAX_COLLECTION_PAGES` (50) pages with ``truncated=True`` when a
+        next link remains. A 4xx error quotes the catalog's text only for a
+        :data:`KNOWN_STAC_ENDPOINTS` host; any other host gets the status only.
 
     Raises
     ------
@@ -831,12 +935,16 @@ async def list_collections(
     try:
         url: Optional[str] = _collections_url(resolved_url)
         scanned = 0
+        pages = 0
+        visited: Set[str] = set()
         while url is not None and scanned < MAX_COLLECTIONS:
+            visited.add(url)
+            pages += 1
             response = await client.get(url)
-            _raise_for_status(response, url=url)
+            _raise_for_status(response, url=url, quote_body=_is_known_catalog(url))
             payload = _parse_json(response)
             raw = payload.get("collections")
-            if not isinstance(raw, list):
+            if not isinstance(raw, list) or not raw:
                 break
             for entry in raw:
                 scanned += 1
@@ -850,6 +958,11 @@ async def list_collections(
             if truncated:
                 break
             url = _next_link(payload)
+            if url is None or url in visited:
+                break
+            if pages >= MAX_COLLECTION_PAGES:
+                truncated = True
+                break
     finally:
         if owns_client:
             await client.aclose()
@@ -879,6 +992,14 @@ def _next_link(payload: Dict[str, Any]) -> Optional[str]:
             if isinstance(href, str) and href:
                 return href
     return None
+
+
+def _is_known_catalog(url: str) -> bool:
+    """Whether ``url``'s host is one of :data:`KNOWN_STAC_ENDPOINTS`' hosts."""
+    try:
+        return httpx.URL(url).host in _KNOWN_CATALOG_HOSTS
+    except Exception:  # pragma: no cover - defensive; malformed URL
+        return False
 
 
 def _host_label(url: str) -> str:
@@ -1223,7 +1344,7 @@ def _validate_page_size(value: Any) -> int:
 _UPSTREAM_DESCRIPTION_MAX = 300
 
 
-def _raise_for_status(response: Any, *, url: str) -> None:
+def _raise_for_status(response: Any, *, url: str, quote_body: bool = True) -> None:
     """Raise a taxonomy error for an HTTP 4xx STAC response.
 
     The shared :class:`~geo_common.http.HttpClient` returns 4xx responses other
@@ -1231,14 +1352,16 @@ def _raise_for_status(response: Any, *, url: str) -> None:
     error body would turn a rejected request into an empty result, so this
     maps them: 400 and 422 -> :class:`ValidationError`, 404 ->
     :class:`NotFoundError`, any other status >= 400 -> :class:`UpstreamError`.
-    The message carries the status and up to 300 characters of the catalog's
-    ``description``/``detail``/``message``/``code``.
+    With ``quote_body`` (the default) the message carries the status and up to
+    300 printable characters of the catalog's
+    ``description``/``detail``/``message``/``code``; without it, only the host
+    and status.
     """
     status = getattr(response, "status_code", 200)
     if not isinstance(status, int) or status < 400:
         return
     host = _host_label(url)
-    description = _upstream_description(response)
+    description = _upstream_description(response) if quote_body else ""
     message = "%s rejected the request with HTTP %d" % (host, status)
     if description:
         message = "%s: %s" % (message, description)
@@ -1257,7 +1380,7 @@ def _raise_for_status(response: Any, *, url: str) -> None:
 
 
 def _upstream_description(response: Any) -> str:
-    """The catalog's error text from a 4xx body, at most 300 characters."""
+    """The catalog's error text from a 4xx body: printable, at most 300 characters."""
     text = ""
     try:
         payload = response.json()
@@ -1274,6 +1397,9 @@ def _upstream_description(response: Any) -> str:
             text = response.text or ""
         except Exception:  # noqa: BLE001 - undecodable body
             text = ""
+    # Control, format (bidi overrides) and other non-printable characters
+    # become spaces before the whitespace collapse.
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
     text = " ".join(text.split())
     if len(text) > _UPSTREAM_DESCRIPTION_MAX:
         text = text[: _UPSTREAM_DESCRIPTION_MAX - 3] + "..."

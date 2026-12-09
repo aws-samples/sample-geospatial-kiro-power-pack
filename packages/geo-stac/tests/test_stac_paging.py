@@ -115,7 +115,7 @@ async def test_post_next_body_sent_unchanged() -> None:
                             "rel": "next",
                             "method": "POST",
                             "merge": False,
-                            "href": "https://example.test/v1/search?p=2",
+                            "href": SEARCH_URL + "?p=2",
                             "body": next_body,
                         }
                     ],
@@ -134,7 +134,7 @@ async def test_post_next_body_sent_unchanged() -> None:
     assert len(items) == 4
     assert len(seen) == 2
     assert seen[1]["method"] == "POST"
-    assert seen[1]["url"] == "https://example.test/v1/search?p=2"
+    assert seen[1]["url"] == SEARCH_URL + "?p=2"
     assert seen[1]["body"] == next_body
 
 
@@ -183,7 +183,7 @@ async def test_merge_true_merges_into_current_body() -> None:
 async def test_get_next_href_followed() -> None:
     """A next link without a method (the STAC default) is followed with GET."""
     seen: List[httpx.Request] = []
-    next_href = "https://example.test/v1/search?token=page-2&limit=2"
+    next_href = SEARCH_URL + "?token=page-2&limit=2"
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
