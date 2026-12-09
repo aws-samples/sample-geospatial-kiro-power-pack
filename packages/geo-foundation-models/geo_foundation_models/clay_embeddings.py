@@ -153,6 +153,11 @@ READ_BATCH_ROWS = 4_096
 #: Longest upstream object name quoted in an error message.
 _MAX_QUOTED_NAME_CHARS = 64
 
+#: Longest file name (the part after the partition prefix) and longest
+#: upstream error text quoted in a per-file error message.
+_MAX_QUOTED_KEY_CHARS = 128
+_MAX_QUOTED_ERROR_CHARS = 300
+
 #: Default cap on the bbox area (km²) accepted for a lookup. A 2,560 m MajorTOM
 #: grid means a large bbox matches an enormous number of cells; this bounds the
 #: amount of cloud data scanned, mirroring the ``vector_features`` area gate.
@@ -543,10 +548,28 @@ def _quote_name(name: Any) -> str:
     :data:`_MAX_QUOTED_NAME_CHARS` characters, so a bucket listing cannot
     smuggle long or invisible text into the agent's context.
     """
-    cleaned = "".join(ch if ch.isprintable() else "?" for ch in str(name))
-    if len(cleaned) > _MAX_QUOTED_NAME_CHARS:
-        cleaned = cleaned[: _MAX_QUOTED_NAME_CHARS - 3] + "..."
+    return _clean_text(name, _MAX_QUOTED_NAME_CHARS)
+
+
+def _clean_text(text: Any, limit: int) -> str:
+    """``text`` with non-printables replaced by ``?``, truncated to ``limit``."""
+    cleaned = "".join(ch if ch.isprintable() else "?" for ch in str(text))
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3] + "..."
     return cleaned
+
+
+def _quote_path(path: str) -> str:
+    """An upstream object path made safe to quote in an error message.
+
+    The file name comes from the bucket listing, so like :func:`_quote_name`
+    it has non-printable characters replaced and is truncated, here to
+    :data:`_MAX_QUOTED_KEY_CHARS` characters. The partition prefix before it
+    is the one the reader built, so it is kept whole (non-printables are still
+    replaced). The raw path stays in the error's ``detail``.
+    """
+    head, sep, name = str(path).rpartition("/")
+    return _clean_text(head, len(head)) + sep + _clean_text(name, _MAX_QUOTED_KEY_CHARS)
 
 
 class S3ParquetEmbeddingReader:
@@ -691,13 +714,14 @@ class S3ParquetEmbeddingReader:
         import pyarrow.compute as pc  # noqa: PLC0415
         import pyarrow.parquet as pq  # noqa: PLC0415
 
+        quoted = _quote_path(file_path)
         max_bytes = MAX_PARQUET_FILE_BYTES
         max_rows = MAX_PARQUET_ROWS
         batch_rows = READ_BATCH_ROWS
         if size is not None and size > max_bytes:
             raise UpstreamError(
                 "%s is %d bytes, over the reader's limit of %d bytes"
-                % (file_path, size, max_bytes),
+                % (quoted, size, max_bytes),
                 source=_SOURCE,
                 detail={"path": file_path, "size": size, "max_bytes": max_bytes},
             )
@@ -717,7 +741,7 @@ class S3ParquetEmbeddingReader:
             if meta.num_rows > max_rows:
                 raise UpstreamError(
                     "%s has %d rows, over the reader's limit of %d rows"
-                    % (file_path, meta.num_rows, max_rows),
+                    % (quoted, meta.num_rows, max_rows),
                     source=_SOURCE,
                     detail={
                         "path": file_path,
@@ -729,7 +753,7 @@ class S3ParquetEmbeddingReader:
             if missing:
                 raise UpstreamError(
                     "%s lacks the column(s) %s"
-                    % (file_path, ", ".join(missing)),
+                    % (quoted, ", ".join(missing)),
                     source=_SOURCE,
                     detail={"path": file_path, "missing": missing},
                 )
@@ -782,7 +806,7 @@ class S3ParquetEmbeddingReader:
                         "%s row group %d holds %d embedding values for %d rows, "
                         "more than %d per row"
                         % (
-                            file_path,
+                            quoted,
                             rg,
                             values,
                             rg_meta.num_rows,
@@ -811,7 +835,7 @@ class S3ParquetEmbeddingReader:
                         raise UpstreamError(
                             "%s has an embedding of length %s; expected %d"
                             % (
-                                file_path,
+                                quoted,
                                 length if length >= 0 else "null",
                                 CLAY_V15_DIMENSION,
                             ),
@@ -829,7 +853,13 @@ class S3ParquetEmbeddingReader:
                             return
         except (OSError, pa.ArrowException) as exc:
             raise UpstreamError(
-                "could not read %s: %s" % (file_path, exc),
+                "could not read %s: %s"
+                % (
+                    quoted,
+                    _clean_text(
+                        str(exc).replace(file_path, quoted), _MAX_QUOTED_ERROR_CHARS
+                    ),
+                ),
                 source=_SOURCE,
                 detail={"path": file_path},
                 original=str(exc) or type(exc).__name__,

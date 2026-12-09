@@ -404,3 +404,37 @@ def test_layout_error_sanitizes_and_truncates_names(tmp_path):
     assert found.startswith("?[31m")
     assert found.endswith("...")
     assert found in message
+
+
+_HOSTILE_FILE = "\x1b[31m\u202e" + "B" * 200 + ".parquet"
+
+
+def _write_hostile(tmp_path: Path, kind: str) -> None:
+    directory = tmp_path / _PREFIX / _AGG_9X
+    directory.mkdir(parents=True)
+    path = directory / _HOSTILE_FILE
+    if kind == "corrupt":
+        path.write_bytes(
+            b"PAR1" + b"\x00" * 24 + (1919251567).to_bytes(4, "little") + b"PAR1"
+        )
+    else:
+        chips = [_chip("c%d" % i, "S2B", _LAKEWOOD_CHIP) for i in range(3)]
+        pq.write_table(pa.Table.from_pylist(chips, schema=_SCHEMA), path)
+
+
+@pytest.mark.parametrize("kind", ["corrupt", "row-cap"])
+def test_per_file_errors_sanitize_and_truncate_the_file_name(
+    tmp_path, monkeypatch, kind
+):
+    """Review R-2: a listed object key is quoted like a layout name (17-F4)."""
+    _write_hostile(tmp_path, kind)
+    monkeypatch.setattr(clay_module, "MAX_PARQUET_ROWS", 2)
+    with pytest.raises(UpstreamError) as exc:
+        _lookup_lakewood(tmp_path)
+    message = str(exc.value)
+    assert "\x1b" not in message
+    assert "\u202e" not in message
+    assert "B" * 126 not in message
+    assert ("/%s/?[31m?B" % _AGG_9X) in message
+    assert "?[31m?" + "B" * 119 + "..." in message  # 128 characters
+    assert exc.value.detail["path"].endswith(_HOSTILE_FILE)
