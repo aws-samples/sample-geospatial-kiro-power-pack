@@ -1,5 +1,5 @@
 {
-  "description": "Pre-selected Sentinel-2 L2A Cloud-Optimized GeoTIFF (COG) band URLs over Denver for Lab 07 (band math: NDVI, NDWI, NDBI). These point to the public sentinel-cogs S3 bucket (no credentials required with --no-sign-request). If a specific scene is unavailable, use geo-stac to search for a current low-cloud scene over the Denver AOI and substitute the URLs.",
+  "description": "Pre-selected Sentinel-2 L2A Cloud-Optimized GeoTIFF (COG) band URLs over Denver for Lab 07 (band math: NDVI, NDWI, NDBI). These are https URLs on the public sentinel-cogs bucket; no AWS credentials needed. Each band is its own single-band file, so pass them to geo-raster band_math or zonal_band_math as assets={\"B08\": <href>, \"B04\": <href>}. If a scene is unavailable, use geo-stac stac_search to find a current low-cloud scene over the Denver AOI and substitute its URLs.",
   "area_of_interest": {
     "name": "Denver, Colorado",
     "bbox": [-105.11, 39.61, -104.60, 39.91],
@@ -8,39 +8,49 @@
   "band_formulas": {
     "NDVI": "(B08 - B04) / (B08 + B04)",
     "NDWI": "(B03 - B08) / (B03 + B08)",
-    "NDBI": "(B11 - B08) / (B11 + B08)"
+    "NDBI": "(B11 - B8A) / (B11 + B8A)"
   },
+  "band_formula_note": "B11 and B8A are both 20 m bands. geo-raster doesn't resample, and B08 is 10 m, so NDBI pairs B11 with B8A (narrow NIR) instead of B08. NDVI and NDWI use the 10 m bands.",
   "scenes": [
     {
       "label": "denver_summer_2024",
-      "datetime": "2024-06-15",
-      "note": "Summer scene — expect high NDVI in parks and irrigated areas.",
+      "id": "S2B_13TDE_20240616_0_L2A",
+      "datetime": "2024-06-16",
+      "note": "Summer scene (0.5% cloud). Expect high NDVI in parks and irrigated areas. The scene covers the eastern part of tile 13TDE, including downtown and City Park.",
       "bands": {
-        "B02": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240615_0_L2A/B02.tif",
-        "B03": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240615_0_L2A/B03.tif",
-        "B04": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240615_0_L2A/B04.tif",
-        "B08": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240615_0_L2A/B08.tif",
-        "B11": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240615_0_L2A/B11.tif",
-        "B12": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240615_0_L2A/B12.tif"
+        "B02": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B02.tif",
+        "B03": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B03.tif",
+        "B04": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B04.tif",
+        "B08": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B08.tif",
+        "B8A": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B8A.tif",
+        "B11": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B11.tif",
+        "B12": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/6/S2B_13TDE_20240616_0_L2A/B12.tif"
       }
     },
     {
       "label": "denver_winter_2024",
-      "datetime": "2024-01-20",
-      "note": "Winter scene — lower NDVI, useful for the seasonal time-series exercise. Substitute a real low-cloud January scene ID from geo-stac if this one is cloudy.",
+      "id": "S2A_13TDE_20240123_0_L2A",
+      "datetime": "2024-01-23",
+      "note": "Winter scene (0.3% cloud). Lower NDVI, useful for the seasonal time-series exercise. Same MGRS tile (13TDE) as the summer scene, so the two share one pixel grid.",
       "bands": {
-        "B03": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2B_13TDE_20240120_0_L2A/B03.tif",
-        "B04": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2B_13TDE_20240120_0_L2A/B04.tif",
-        "B08": "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2B_13TDE_20240120_0_L2A/B08.tif"
+        "B03": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2A_13TDE_20240123_0_L2A/B03.tif",
+        "B04": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2A_13TDE_20240123_0_L2A/B04.tif",
+        "B08": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2A_13TDE_20240123_0_L2A/B08.tif",
+        "B8A": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2A_13TDE_20240123_0_L2A/B8A.tif",
+        "B11": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/DE/2024/1/S2A_13TDE_20240123_0_L2A/B11.tif"
       }
     }
   ],
   "windowed_read_example": {
     "center": [-104.955, 39.748],
-    "note": "Denver's City Park — used in the windowed-read exercise.",
+    "note": "Denver's City Park, used in the windowed-read exercise. geo-raster window boxes are in the file's CRS (UTM 13N for these scenes): pass window_bbox_utm as {\"bbox\": [...]}, or window_bbox_lonlat as {\"bbox\": [...], \"crs\": \"EPSG:4326\"}. The UTM box is snapped to the 20 m pixel grid, so it resolves to exactly 500 x 500 pixels (250 x 250 for the 20 m bands).",
+    "utm_epsg": 32613,
+    "window_bbox_utm": [501360, 4397300, 506360, 4402300],
+    "window_bbox_lonlat": [-104.9841, 39.7256, -104.9257, 39.7706],
     "window_size_m": 5000,
     "resolution_m": 10,
     "expected_pixels_per_side": 500,
-    "expected_total_pixels": 250000
+    "expected_total_pixels": 250000,
+    "value_budget_note": "250,000 values fit geo-raster's default read_window/band_math budget of 262,144 values (GEO_RASTER_MAX_WINDOW_VALUES). A larger window is rejected; use zonal_band_math for statistics over larger areas."
   }
 }
