@@ -1,12 +1,14 @@
 """Which hrefs ``validate_format`` reads, and how (security review 0-P1).
 
 Offline: S3 calls are monkeypatched, HTTP goes through ``httpx.MockTransport``
-or the address guard over a recording ``httpcore`` mock backend, so no test
-opens a socket.
+or the address guard over a recording ``httpcore`` mock backend. The one
+exception is the GDAL content test (review R-1): it runs a recording HTTP
+server on 127.0.0.1 so it can prove GDAL sends no request of its own.
 """
 
 from __future__ import annotations
 
+import http.server
 import os
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -526,3 +528,110 @@ def test_redirect_to_private_host_is_refused(temp_dir) -> None:
     assert exc.value.detail["kind"] == "private"
     assert backend.connects == [("93.184.216.34", 80)]
     assert _leftovers(temp_dir) == []
+
+
+# ---------------------------------------------------------------------------
+# GDAL must not follow URLs written inside the file (review R-1)
+# ---------------------------------------------------------------------------
+
+
+class _RecordingHandler(http.server.BaseHTTPRequestHandler):
+    requests: List[Tuple[str, str]] = []
+
+    def _record(self) -> None:
+        type(self).requests.append((self.command, self.path))
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_HEAD = do_POST = _record
+
+    def log_message(self, *args: Any) -> None:  # keep test output quiet
+        pass
+
+
+@pytest.fixture
+def recording_server():
+    """A 127.0.0.1 HTTP server that records every request GDAL might send."""
+    _RecordingHandler.requests = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RecordingHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield "http://127.0.0.1:%d" % server.server_address[1], _RecordingHandler.requests
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _wmts_document(base: str) -> bytes:
+    return (
+        "<GDAL_WMTS><GetCapabilitiesUrl>%s/latest/meta-data/caps"
+        "</GetCapabilitiesUrl></GDAL_WMTS>" % base
+    ).encode("ascii")
+
+
+def _vrt_document(base: str) -> bytes:
+    return (
+        '<VRTDataset rasterXSize="1" rasterYSize="1">'
+        '<VRTRasterBand dataType="Byte" band="1"><SimpleSource>'
+        '<SourceFilename relativeToVRT="0">/vsicurl/%s/vrt-src.tif</SourceFilename>'
+        "<SourceBand>1</SourceBand></SimpleSource></VRTRasterBand></VRTDataset>"
+        % base
+    ).encode("ascii")
+
+
+_URL_DOCUMENTS = [
+    pytest.param(_wmts_document, id="gdal-wmts"),
+    pytest.param(_vrt_document, id="vrt-vsicurl"),
+]
+
+
+@pytest.mark.parametrize("document", _URL_DOCUMENTS)
+def test_local_file_naming_urls_is_not_followed(
+    tmp_path, recording_server, document
+) -> None:
+    base, requests = recording_server
+    path = tmp_path / "looks-like.tif"
+    path.write_bytes(document(base))
+    result = validate_format(str(path), "COG")
+    assert result.valid is False
+    assert result.reason.startswith("could not open as a GeoTIFF")
+    assert requests == []
+
+
+@pytest.mark.parametrize("document", _URL_DOCUMENTS)
+def test_downloaded_file_naming_urls_is_not_followed(
+    temp_dir, recording_server, document
+) -> None:
+    base, requests = recording_server
+    body = document(base)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    result = validate_format(
+        "https://data.example.com/x.tif",
+        "COG",
+        policy=HrefPolicy(),
+        transport=httpx.MockTransport(handler),
+    )
+    assert result.valid is False
+    assert result.reason.startswith("could not open as a GeoTIFF")
+    assert requests == []
+    assert _leftovers(temp_dir) == []
+
+
+def test_cog_is_opened_with_the_gtiff_driver_only(monkeypatch) -> None:
+    seen: List[Any] = []
+
+    def _open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("driver"))
+        raise RasterioIOError("stop here")
+
+    monkeypatch.setattr(rasterio, "open", _open)
+    validate_format("s3://bucket/x.tif", "COG", policy=HrefPolicy())
+    validate_format(
+        "s3://bucket/x.tif", "COG", policy=HrefPolicy(use_aws_credentials=True)
+    )
+    assert seen == ["GTiff", "GTiff"]

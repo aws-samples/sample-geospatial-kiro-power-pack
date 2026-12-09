@@ -141,6 +141,12 @@ def _validate_cog(path: str, *, href: str, unsigned_s3: bool = False) -> FormatV
 
     ``unsigned_s3`` opens an ``s3://`` path with ``AWS_NO_SIGN_REQUEST=YES``,
     so no AWS credentials are looked up or sent.
+
+    The file is opened with the GTiff driver only. GDAL's autodetection would
+    also accept WMTS, WMS and VRT documents, whose content names URLs (or
+    ``/vsis3/`` objects) that GDAL then fetches itself, outside the address
+    guard and with its own AWS credential chain. GTiff reads COGs and cannot
+    reference external URLs, so anything else is reported as not a GeoTIFF.
     """
     import rasterio
     from rasterio.errors import RasterioError, RasterioIOError
@@ -152,7 +158,7 @@ def _validate_cog(path: str, *, href: str, unsigned_s3: bool = False) -> FormatV
     )
     try:
         with env:
-            with rasterio.open(path) as ds:
+            with rasterio.open(path, driver="GTiff") as ds:
                 driver = ds.driver
                 is_tiled = bool(ds.profile.get("tiled", False))
                 overview_levels = len(ds.overviews(1)) if ds.count >= 1 else 0
