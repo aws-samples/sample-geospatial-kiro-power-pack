@@ -100,7 +100,7 @@ class GeoFoundationModelsServer(BaseGeoServer):
 
     pillar = "C"
     server_name = "geo-foundation-models"
-    version = "0.3.0"
+    version = "0.4.0"
 
     def __init__(
         self,
@@ -516,12 +516,22 @@ class GeoFoundationModelsServer(BaseGeoServer):
 
         Looks up precomputed 1024-d Clay v1.5 Sentinel-2 embeddings from the
         open LGND / Source Cooperative dataset (CC-BY 4.0, anonymous S3) for the
-        given bounding box and optional ``[start, end]`` date range. ``product``
-        is ``"aggregated"`` (one record per MajorTOM cell per month) or
-        ``"scene"`` (per Sentinel-2 scene). The bbox area is gated and the
-        number of returned records is capped at ``limit`` (default 50) so the
-        response stays small; the dataset only publishes June 2024 and June
-        2025, so a range outside those returns no records.
+        given bounding box (lon/lat, EPSG:4326) and optional ``[start, end]``
+        date range. ``product`` is ``"aggregated"`` (one record per MajorTOM
+        cell per month; reads the 2-character geohash partitions the bbox
+        touches) or ``"scene"`` (per Sentinel-2 scene; reads the MGRS
+        grid-zone partitions the bbox touches, including the adjacent
+        latitude band near a band edge, because tiles overlap band
+        boundaries). The bbox area is gated and the number of returned records
+        is capped at ``limit`` (default 50) so the response stays small; the
+        dataset only publishes June 2024 and June 2025, so a range outside
+        those returns no records. Cost: a lookup that finds a matching file
+        reads files of about 70-330 MiB, and can take tens of seconds to
+        minutes from outside us-west-2 and about 1-2 GiB of memory; a bbox
+        with no matching file returns in seconds. If the dataset's partition
+        layout no longer matches what the reader expects, or S3 listing or
+        reading fails, the call raises an error instead of returning an empty
+        list, so an empty result is not a hidden failure.
         """
         return _lookup_embeddings(
             bbox=bbox,
