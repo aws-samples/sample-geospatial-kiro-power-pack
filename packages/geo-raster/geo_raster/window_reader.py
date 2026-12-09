@@ -76,7 +76,11 @@ DEFAULT_MAX_WINDOW_VALUES = 262_144
 MAX_WINDOW_VALUES_ENV = "GEO_RASTER_MAX_WINDOW_VALUES"
 #: Default zonal value budget: the union window of the zones may hold at most
 #: 4096 x 4096 pixels (a 41 km square of Sentinel-2 10 m pixels). The zonal
-#: tools hold the window as Python floats, so this bounds their memory.
+#: tools hold the window as Python floats, so their memory grows with it:
+#: measured peak RSS is about 170 bytes per window value for
+#: ``zonal_statistics`` and about 250 for a two-asset ``zonal_band_math``,
+#: i.e. about 2.7 GiB and 3.9 GiB for one call at this default (uint16
+#: 512 x 512-tile COGs, Python 3.12). Lower the budget on smaller hosts.
 DEFAULT_MAX_ZONAL_VALUES = 16_777_216
 #: Environment variable that overrides :data:`DEFAULT_MAX_ZONAL_VALUES`.
 MAX_ZONAL_VALUES_ENV = "GEO_RASTER_MAX_ZONAL_VALUES"
