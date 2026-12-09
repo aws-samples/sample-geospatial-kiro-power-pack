@@ -8,9 +8,13 @@ including a floating-point predictor (3) asset.
 
 from __future__ import annotations
 
+import struct
+import zlib
+
 import pytest
 
-from geo_common.cog import CogReader, HttpRangeReader
+from geo_common.cog import MAX_TILE_SAMPLES, CogReader, HttpRangeReader, _lzw_decode
+from geo_common.errors import UpstreamError
 from geo_common.testing import RecordingByteRangeReader, build_cog
 
 _GT = (0.0, 1.0, 0.0, 4.0, 0.0, -1.0)
@@ -97,6 +101,8 @@ async def test_geokeys_user_defined_is_none() -> None:
         [1, 1, 0, 3, 1024, 0, 1, 1],    # declares 3 keys, carries 1
         [1, 1, 0, -1],                  # negative key count
         ["x", 1, 0, 0],                 # not integers
+        [1.0, 1.0, 0.0, 1.0, 1024.0, 0.0, 1.0, float("inf")],  # DOUBLE-typed, inf value
+        [1, 1, 0, float("inf")],        # inf key count
     ],
 )
 def test_geokeys_malformed_directory_is_none(raw) -> None:
@@ -114,3 +120,112 @@ async def test_header_only_cog_opens_with_large_extent() -> None:
     meta = await CogReader(RecordingByteRangeReader(cog), source_id="mem").open()
     assert (meta.width, meta.height, meta.samples_per_pixel) == (2048, 2048, 1)
     assert len(meta.tile_offsets) == 4
+
+
+# ---------------------------------------------------------------------------
+# Bounded tile decode (18-P1)
+# ---------------------------------------------------------------------------
+
+
+def _single_tile_header(tile: int, *, bands: int = 1, planar_config: int = 1) -> bytes:
+    """A header-only COG made of one ``tile`` x ``tile`` tile (per plane)."""
+    return build_cog(
+        width=tile, height=tile, tile_width=tile, tile_height=tile,
+        bands=[[]] * bands, dtype="uint8", geotransform=_GT,
+        planar_config=planar_config, header_only=True,
+    )
+
+
+async def test_oversized_tile_refused_at_open_without_tile_read() -> None:
+    cog = _single_tile_header(4096)
+    reader = RecordingByteRangeReader(cog)
+    with pytest.raises(UpstreamError) as exc:
+        await CogReader(reader, source_id="mem").open()
+    message = str(exc.value)
+    assert "4096 x 4096 pixels x 1 sample(s) = 16,777,216 values per tile" in message
+    assert f"{MAX_TILE_SAMPLES:,}" in message
+    tile_offset = len(cog) - 1  # the one 1-byte placeholder tile ends the file
+    assert tile_offset not in reader.fetched_offsets()
+
+
+@pytest.mark.parametrize(
+    ("tile", "bands", "planar_config", "opens"),
+    [
+        (2048, 1, 1, True),    # exactly MAX_TILE_SAMPLES
+        (1024, 4, 1, True),    # 1024 x 1024 x 4 interleaved
+        (1024, 5, 1, False),   # one sample per pixel too many
+        (2048, 3, 2, True),    # separate planes: one band per tile read
+    ],
+)
+async def test_tile_sample_limit(tile: int, bands: int, planar_config: int, opens: bool) -> None:
+    cog = _single_tile_header(tile, bands=bands, planar_config=planar_config)
+    reader = CogReader(RecordingByteRangeReader(cog), source_id="mem")
+    if opens:
+        meta = await reader.open()
+        assert meta.tile_width == tile
+    else:
+        with pytest.raises(UpstreamError):
+            await reader.open()
+
+
+async def test_tile_byte_count_over_bound_refused_before_read() -> None:
+    values = list(range(16))
+    cog = build_cog(
+        width=4, height=4, tile_width=4, tile_height=4,
+        bands=[values], dtype="uint16", geotransform=_GT,
+    )
+    source = RecordingByteRangeReader(cog)
+    reader = CogReader(source, source_id="mem")
+    meta = await reader.open()
+    tile_offset = meta.tile_offsets[0]
+    expected = 16 * 2
+    meta.tile_byte_counts[0] = 2 * expected + 1024  # the bound itself is allowed
+    assert (await reader.read_window_pixels(col_off=0, row_off=0, width=4, height=4, bands=[1]))[0] == values
+    source.reads.clear()
+    meta.tile_byte_counts[0] = 2 * expected + 1025
+    with pytest.raises(UpstreamError) as exc:
+        await reader.read_window_pixels(col_off=0, row_off=0, width=1, height=1, bands=[1])
+    assert "1,089 bytes" in str(exc.value)
+    assert tile_offset not in source.fetched_offsets()
+
+
+async def test_deflate_tile_inflating_past_its_size_reads_correct_window() -> None:
+    values = [i * 3 for i in range(16)]
+    cog = build_cog(
+        width=4, height=4, tile_width=4, tile_height=4,
+        bands=[values], dtype="uint16", geotransform=_GT, compression="deflate",
+    )
+    tile = struct.pack("<16H", *values)
+    payload = zlib.compress(tile + b"\xff" * (9 * len(tile)))  # inflates to 10x
+    reader = CogReader(RecordingByteRangeReader(cog + payload), source_id="mem")
+    meta = await reader.open()
+    meta.tile_offsets[0] = len(cog)
+    meta.tile_byte_counts[0] = len(payload)
+    band = await reader.read_window_pixels(col_off=1, row_off=1, width=2, height=2, bands=[1])
+    assert band[0] == [values[5], values[6], values[9], values[10]]
+
+
+def _lzw_zero_run_stream() -> bytes:
+    """Hand-packed 9-bit TIFF LZW: Clear, 0, then 258..509 (growing zero runs)."""
+    codes = [256, 0] + list(range(258, 510)) + [257]
+    bits = 0
+    nbits = 0
+    out = bytearray()
+    for code in codes:
+        bits = (bits << 9) | code
+        nbits += 9
+        while nbits >= 8:
+            nbits -= 8
+            out.append((bits >> nbits) & 0xFF)
+    if nbits:
+        out.append((bits << (8 - nbits)) & 0xFF)
+    return bytes(out)
+
+
+def test_lzw_decode_stops_at_max_out() -> None:
+    stream = _lzw_zero_run_stream()
+    full = _lzw_decode(stream)
+    assert len(full) == 32_131 and set(full) == {0}
+    capped = _lzw_decode(stream, max_out=10)
+    assert capped == b"\x00" * 10
+    assert _lzw_decode(stream, max_out=40_000) == full
