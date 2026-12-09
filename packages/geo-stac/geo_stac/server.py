@@ -25,7 +25,7 @@ This module also fulfils the catalog/credential/error contract for ``geo-stac``
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 from geo_common.errors import (
     AuthenticationError,
@@ -42,10 +42,12 @@ from geo_common.models import (
 from geo_common.server import BaseGeoServer
 
 from geo_stac.search import (
+    DEFAULT_LIMIT,
     DEFAULT_STAC_API_URL,
     KNOWN_STAC_ENDPOINTS,
     CollectionList,
     StacItem,
+    StacItemSummary,
     StacSearchResult,
     list_collections,
     stac_search,
@@ -66,7 +68,7 @@ class GeoStacServer(BaseGeoServer):
 
     pillar = "A"
     server_name = "geo-stac"
-    version = "0.3.0"
+    version = "0.4.0"
 
     #: ``geo-stac`` wraps open STAC APIs (Requirement 7.9 MVP). The two keys
     #: below are *Optional*: open access works without them, but configuring
@@ -123,12 +125,15 @@ class GeoStacServer(BaseGeoServer):
                 name="stac_search",
                 pillar=self.pillar,
                 capability_description=(
-                    "Search a STAC catalog (default Earth Search / Element 84, "
-                    "or any STAC-API endpoint) by bounding box and datetime "
-                    "range, returning matching items with asset references and "
-                    "spatio-temporal metadata (capped at 1,000). Pass "
-                    "'collections' to scope the search; Planetary Computer and "
-                    "CMR-STAC return nothing without it."
+                    "Search a STAC catalog (default Earth Search, or any "
+                    "STAC-API endpoint) by bbox and datetime range, returning "
+                    "items with asset references and spatio-temporal metadata. "
+                    "Paged 100 per request; default limit 100, capped at 1,000. "
+                    "Filter with max_cloud_coverage (0-100), order with sortby "
+                    "(e.g. 'eo:cloud_cover'), and pass summary=true with "
+                    "assets=[...] for compact results. Pass 'collections' to "
+                    "scope the search; Planetary Computer and CMR-STAC return "
+                    "nothing without it."
                 ),
                 openness_tier=OpennessTier.OPEN,
                 provider_server=self.server_name,
@@ -184,15 +189,53 @@ class GeoStacServer(BaseGeoServer):
         bbox: Tuple[float, float, float, float],
         datetime_range: Tuple[str, str],
         collections: Optional[List[str]] = None,
-        limit: int = 1000,
-    ) -> List[StacItem]:
+        limit: int = DEFAULT_LIMIT,
+        max_cloud_coverage: Optional[float] = None,
+        sortby: Optional[str] = None,
+        summary: bool = False,
+        assets: Optional[List[str]] = None,
+    ) -> List[Union[StacItem, StacItemSummary]]:
         """Search the configured STAC catalog (see :func:`geo_stac.search.stac_search`).
 
-        Validation errors for malformed parameters (Requirement 7.12) are raised
-        by the wrapped :func:`geo_stac.search.stac_search` before any network
-        call and propagate unchanged. Any failure reaching the wrapped STAC
-        source is mapped onto the shared ``Error_Taxonomy`` (Requirement 11.2)
-        and refined by :meth:`_refine_stac_error`:
+        ``bbox`` is ``(west, south, east, north)`` in EPSG:4326 degrees and
+        ``datetime_range`` is ``(start, end)`` ISO-8601; a bare date covers the
+        whole day, and a timestamp needs a time zone (``Z``).
+
+        Paging: the tool requests at most 100 items per page and follows the
+        catalog's next links until ``limit`` items are collected (default 100,
+        at most 1,000) or the catalog has no more matches.
+
+        Filters and order:
+
+        * ``max_cloud_coverage`` - keep items whose ``eo:cloud_cover`` is at
+          most this percentage (0-100, inclusive). Sent as the STAC Query
+          extension ``{"eo:cloud_cover": {"lte": value}}``; the catalog applies
+          it, and items without ``eo:cloud_cover`` don't match. CQL2 filters
+          are not supported.
+        * ``sortby`` - comma-separated fields, each with an optional leading
+          ``-`` (descending) or ``+`` (ascending, the default):
+          ``"eo:cloud_cover"`` for least cloudy first, ``"-datetime"`` for
+          newest first, ``"eo:cloud_cover,-datetime"``. Property names are sent
+          as ``properties.<name>``; ``id`` and ``collection`` as is.
+
+        Result size: a full Earth Search Sentinel-2 item is about 21 KB (35
+        assets), so 100 full items are about 2 MB. ``summary=true`` returns
+        compact items ``{id, datetime, cloud_cover, bbox (4 decimals),
+        mgrs_tile, boa_offset_applied, hrefs}``, where ``hrefs`` maps only the
+        asset keys named in ``assets`` to their URLs: about 220 characters per
+        item plus about 130 per asset href, so about 50 items with up to 3
+        assets stay under 30,000 characters. Without ``summary``, ``assets``
+        trims each full item's ``assets`` to the named keys; keys an item
+        lacks are skipped. Earth Search Sentinel-2 L2A keys include ``blue``,
+        ``green``, ``red``, ``nir`` (B08), ``nir08`` (B8A), ``swir16`` (B11),
+        ``swir22`` (B12), ``scl`` and ``visual``.
+
+        Errors: malformed parameters raise a ``validation`` error before any
+        request. A catalog rejection is an error, never an empty result: HTTP
+        400/422 -> ``validation`` with the catalog's message, 404 ->
+        ``not-found``, other 4xx -> ``upstream``. Failures reaching the source
+        are mapped onto the shared ``Error_Taxonomy`` (Requirement 11.2) by
+        :meth:`_refine_stac_error`:
 
         * an unreachable / >30s source -> an **availability** error
           (``NETWORK``) identifying the source, with no partial results
@@ -208,6 +251,10 @@ class GeoStacServer(BaseGeoServer):
                 limit=limit,
                 http=self.http,
                 api_url=self.api_url,
+                max_cloud_coverage=max_cloud_coverage,
+                sortby=sortby,
+                summary=summary,
+                assets=assets,
             )
         except GeoError as exc:
             # Already taxonomy-classified (HttpClient / inner validation).
@@ -223,13 +270,15 @@ class GeoStacServer(BaseGeoServer):
         bbox: Tuple[float, float, float, float],
         datetime_range: Tuple[str, str],
         collections: Optional[List[str]] = None,
-        limit: int = 1000,
+        limit: int = DEFAULT_LIMIT,
         dedupe: str = "scene",
     ) -> StacSearchResult:
         """Federated STAC search across the known catalogs (graceful degradation).
 
         Queries Earth Search, Planetary Computer, CMR-STAC, Copernicus, and USGS
-        concurrently through the shared HTTP client, **round-robin merges** the
+        concurrently through the shared HTTP client, paging each catalog (100
+        items per request) up to ``limit`` (default 100, at most 1,000; each
+        full item is about 21 KB), **round-robin merges** the
         matches (one per catalog in turn) up to ``limit``, and returns a
         :class:`~geo_stac.search.StacSearchResult` with per-source provenance.
         ``dedupe`` controls cross-catalog de-duplication: ``"scene"`` (default)
@@ -237,7 +286,8 @@ class GeoStacServer(BaseGeoServer):
         different ids into one item (by acquisition instant + MGRS tile), while
         ``"id"`` keeps each catalog's copy. A malformed bbox/datetime/limit or an
         unknown ``dedupe`` raises a ``ValidationError`` before any network call
-        (Requirement 7.12); an unavailable source does not fail the search - it
+        (Requirement 7.12); an unavailable source, or one that rejects the
+        request with HTTP 4xx, does not fail the search - it
         is reported in ``sources`` and the result is marked ``partial``
         (Requirement 7.11-style graceful degradation).
         """

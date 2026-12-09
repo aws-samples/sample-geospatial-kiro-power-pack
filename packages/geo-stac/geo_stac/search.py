@@ -8,20 +8,35 @@ adapts it to the Power Pack conventions.
 Behavior contract (design.md "Pillar A — Data Connectors"):
 
 * :func:`stac_search` returns matching items, **each** carrying its asset
-  references and its spatial + temporal metadata (Requirement 7.1).
+  references and its spatial + temporal metadata (Requirement 7.1), or, with
+  ``summary=True``, a compact :class:`StacItemSummary` per item.
 * It returns **at most** the configured maximum of :data:`MAX_ITEMS` (1,000)
-  items per response, clamping a larger requested ``limit`` down to the cap
-  (Requirement 7.1).
+  items per call, clamping a larger requested ``limit`` down to the cap
+  (Requirement 7.1). The default ``limit`` is :data:`DEFAULT_LIMIT` (100).
+* It pages: each request asks for at most :data:`PAGE_SIZE_MAX` (100) items
+  and the search follows the catalog's ``rel="next"`` link (honoring its
+  ``method``, ``href``, ``body`` and ``merge``) until ``limit`` items are
+  collected, a page returns fewer items than requested, ``numberMatched`` is
+  reached, or there is no next link. Earth Search returns a next link even on
+  its last page, so the short-page rule is what stops a one-page search after
+  one request. One large page fails on Earth Search (HTTP 502 above about 267
+  Sentinel-2 items), which is why the page size is bounded.
 * It validates every user-supplied parameter *before* any network call and
   raises a :class:`~geo_common.errors.ValidationError` (taxonomy
   ``validation``) naming the invalid parameter for a malformed bounding box, an
-  out-of-range coordinate, a non-positive limit, an unparseable datetime, or a
-  time range whose start is later than its end (Requirement 7.12).
+  out-of-range coordinate, a non-positive limit, an unparseable datetime, a
+  time range whose start is later than its end (Requirement 7.12), an
+  out-of-range ``max_cloud_coverage``, or a malformed ``sortby``.
+* A catalog that rejects a request with HTTP 4xx raises an error instead of
+  yielding an empty result: 400/422 -> ``validation``, 404 -> ``not-found``,
+  any other 4xx -> ``upstream``. The shared client already raises for 401,
+  403, 429 and 5xx.
 
 The single async :class:`~geo_common.http.HttpClient` from ``geo-common`` is
-used for the outbound POST to the STAC ``/search`` endpoint, so retry/backoff,
-rate-limit handling, and the 30-second per-request timeout (Requirement 7.1's
-"within 30 seconds") are all inherited from the shared client.
+used for the outbound requests to the STAC ``/search`` endpoint, so
+retry/backoff, rate-limit handling, and the 30-second per-request timeout
+(Requirement 7.1's "within 30 seconds") are all inherited from the shared
+client.
 
 Python 3.10+ : uses ``from __future__ import annotations`` and ``X | None``
 union syntax is therefore evaluated lazily where written in annotations.
@@ -33,15 +48,21 @@ import asyncio
 import math
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from pydantic import BaseModel, Field
 
-from geo_common.errors import GeoError, ValidationError
+from geo_common.errors import (
+    GeoError,
+    NotFoundError,
+    UpstreamError,
+    ValidationError,
+)
 from geo_common.http import HttpClient
 
 __all__ = [
     "StacItem",
+    "StacItemSummary",
     "stac_search",
     "stac_search_multi",
     "StacSourceStatus",
@@ -53,11 +74,22 @@ __all__ = [
     "DEFAULT_STAC_API_URL",
     "MAX_ITEMS",
     "MAX_COLLECTIONS",
+    "DEFAULT_LIMIT",
+    "PAGE_SIZE_MAX",
 ]
 
-#: The configured maximum number of items returned per response (Requirement
+#: The configured maximum number of items returned per call (Requirement
 #: 7.1). A requested ``limit`` larger than this is clamped down to it.
 MAX_ITEMS: int = 1000
+
+#: Default ``limit`` for :func:`stac_search` and :func:`stac_search_multi`.
+#: 100 full Earth Search Sentinel-2 items are about 2 MB; the old default of
+#: 1,000 would page to about 21 MB.
+DEFAULT_LIMIT: int = 100
+
+#: Largest page :func:`stac_search` requests from a catalog. Earth Search
+#: answers HTTP 502 for a single Sentinel-2 page above about 267 items.
+PAGE_SIZE_MAX: int = 100
 
 #: Cap on collections returned by :func:`list_collections`, and on how many a
 #: single call will page through, so a large catalog (e.g. Planetary Computer's
@@ -122,16 +154,65 @@ class StacItem(BaseModel):
     properties: Dict[str, Any] = Field(default_factory=dict)
 
 
+class StacItemSummary(BaseModel):
+    """A compact STAC item, returned by :func:`stac_search` with ``summary=True``.
+
+    About 220 characters per item plus about 130 per asset href, against about
+    21 KB for a full Earth Search Sentinel-2 :class:`StacItem`. ``hrefs`` holds
+    only the asset keys named in ``assets``.
+    """
+
+    id: str = Field(description="The STAC item id.")
+    datetime: str = Field(
+        description="ISO-8601 acquisition time (or interval start)."
+    )
+    cloud_cover: Optional[float] = Field(
+        default=None,
+        description="properties['eo:cloud_cover'] in percent, or null.",
+    )
+    bbox: Tuple[float, float, float, float] = Field(
+        description="(west, south, east, north) in EPSG:4326, rounded to 4 decimals."
+    )
+    mgrs_tile: Optional[str] = Field(
+        default=None,
+        description="MGRS tile id such as '13SDD' (Sentinel-2), or null.",
+    )
+    boa_offset_applied: Optional[bool] = Field(
+        default=None,
+        description=(
+            "properties['earthsearch:boa_offset_applied'] (Earth Search "
+            "Sentinel-2 L2A), or null."
+        ),
+    )
+    hrefs: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Asset key -> href for the keys named in 'assets' that the item has.",
+    )
+
+
 async def stac_search(
     *,
     bbox: Tuple[float, float, float, float],
     datetime_range: Tuple[str, str],
     collections: Optional[List[str]] = None,
-    limit: int = MAX_ITEMS,
+    limit: int = DEFAULT_LIMIT,
     http: Optional[HttpClient] = None,
     api_url: str = DEFAULT_STAC_API_URL,
-) -> List[StacItem]:
+    max_cloud_coverage: Optional[float] = None,
+    sortby: Optional[str] = None,
+    summary: bool = False,
+    assets: Optional[List[str]] = None,
+    page_size: int = PAGE_SIZE_MAX,
+) -> List[Union[StacItem, StacItemSummary]]:
     """Search a STAC catalog by spatial + temporal parameters.
+
+    Results are paged: each request asks for at most ``page_size`` items and
+    the search follows the catalog's ``rel="next"`` link until ``limit`` items
+    are collected, a page returns fewer items than it requested,
+    ``numberMatched`` (or ``context.matched``) is reached, or there is no next
+    link. A POST next link is followed with its ``body`` as given
+    (``merge: false``) or merged into the current body (``merge: true``); a
+    next link without a method is followed with GET.
 
     Parameters
     ----------
@@ -145,32 +226,66 @@ async def stac_search(
     collections:
         Optional list of STAC collection ids to restrict the search to.
     limit:
-        Requested maximum number of items. Clamped to :data:`MAX_ITEMS`
-        (1,000); must be a positive integer (Requirements 7.1, 7.12).
+        Requested maximum number of items, default :data:`DEFAULT_LIMIT`
+        (100). Clamped to :data:`MAX_ITEMS` (1,000); must be a positive
+        integer (Requirements 7.1, 7.12).
     http:
         Optional shared :class:`~geo_common.http.HttpClient`. A client is
         created (and closed) for the call when omitted; tests inject a client
         wired to an ``httpx.MockTransport``.
     api_url:
         STAC API root. Defaults to Earth Search (Element 84).
+    max_cloud_coverage:
+        Optional cloud-cover ceiling in percent, ``0``-``100`` inclusive. Sent
+        as the STAC Query extension ``{"eo:cloud_cover": {"lte": value}}``;
+        the catalog evaluates it, so items without ``eo:cloud_cover`` don't
+        match.
+    sortby:
+        Optional comma-separated sort fields, each with an optional leading
+        ``-`` (descending) or ``+`` (ascending, the default), e.g.
+        ``"eo:cloud_cover"`` or ``"eo:cloud_cover,-datetime"``. ``id`` and
+        ``collection`` are sent as is, ``properties.<name>`` is kept, and any
+        other name is sent as ``properties.<name>``.
+    summary:
+        ``True`` returns a :class:`StacItemSummary` per item instead of the
+        full :class:`StacItem`.
+    assets:
+        Optional asset keys to keep. With ``summary=True`` they select the
+        ``hrefs``; otherwise each full item's ``assets`` is trimmed to them.
+        Keys an item lacks are skipped.
+    page_size:
+        Largest page requested, ``1``..:data:`PAGE_SIZE_MAX`. Internal; not
+        exposed on the MCP tool.
 
     Returns
     -------
-    list[StacItem]
+    list[StacItem] | list[StacItemSummary]
         Matching items (at most :data:`MAX_ITEMS`), each with asset references
-        and spatio-temporal metadata (Requirement 7.1).
+        and spatio-temporal metadata (Requirement 7.1), or their summaries.
 
     Raises
     ------
     ValidationError
-        For a malformed bounding box, an out-of-range coordinate, a
-        non-positive ``limit``, an unparseable datetime, or a ``start`` later
-        than ``end`` (Requirement 7.12).
+        Before any request, for a malformed bounding box, an out-of-range
+        coordinate, a non-positive ``limit``, an unparseable datetime, a
+        ``start`` later than ``end`` (Requirement 7.12), or a malformed
+        ``max_cloud_coverage``, ``sortby``, ``summary``, ``assets`` or
+        ``page_size``. Also when the catalog answers HTTP 400 or 422.
+    NotFoundError
+        When the catalog answers HTTP 404.
+    UpstreamError
+        When the catalog answers any other HTTP 4xx (401, 403, 429 and 5xx are
+        raised by the shared client).
     """
     # --- Validate inputs before any network call (Requirement 7.12) ---------
     validated_bbox = _validate_bbox(bbox)
     start, end = _validate_datetime_range(datetime_range)
     effective_limit = _validate_and_cap_limit(limit)
+    cloud_ceiling = _validate_max_cloud_coverage(max_cloud_coverage)
+    sort_spec = _parse_sortby(sortby)
+    want_summary = _validate_summary(summary)
+    asset_keys = _validate_assets(assets)
+    page_limit = _validate_page_size(page_size)
 
     body: Dict[str, Any] = {
         "bbox": list(validated_bbox),
@@ -178,34 +293,159 @@ async def stac_search(
             _normalize_datetime_bound(start, is_end=False),
             _normalize_datetime_bound(end, is_end=True),
         ),
-        "limit": effective_limit,
+        "limit": min(page_limit, effective_limit),
     }
     if collections:
         body["collections"] = list(collections)
+    if cloud_ceiling is not None:
+        body["query"] = {"eo:cloud_cover": {"lte": cloud_ceiling}}
+    if sort_spec is not None:
+        body["sortby"] = sort_spec
 
-    search_url = _search_url(api_url)
+    method = "POST"
+    url = _search_url(api_url)
+    request_body: Optional[Dict[str, Any]] = body
 
+    items: List[StacItem] = []
+    seen_features = 0
     owns_client = http is None
     client = http if http is not None else HttpClient()
     try:
-        response = await client.post(search_url, json=body)
+        while True:
+            if method == "POST":
+                response = await client.post(url, json=request_body)
+            else:
+                response = await client.get(url)
+            _raise_for_status(response, url=url)
+
+            payload = _parse_json(response)
+            features = payload.get("features", [])
+            if not isinstance(features, list):
+                features = []
+            seen_features += len(features)
+
+            for feature in features:
+                if len(items) >= effective_limit:
+                    break
+                item = _feature_to_item(feature, query_bbox=validated_bbox)
+                if item is not None:
+                    items.append(item)
+
+            if len(items) >= effective_limit or not features:
+                break
+            requested = _requested_page_limit(method, url, request_body)
+            if requested is not None and len(features) < requested:
+                break
+            matched = _number_matched(payload)
+            if matched is not None and seen_features >= matched:
+                break
+            following = _next_request(payload, current_body=request_body)
+            if following is None or following == (method, url, request_body):
+                break
+            method, url, request_body = following
     finally:
         if owns_client:
             await client.aclose()
 
-    payload = _parse_json(response)
-    features = payload.get("features", [])
-    if not isinstance(features, list):
-        features = []
+    if want_summary:
+        return [_summarize(item, asset_keys or []) for item in items]
+    if asset_keys is not None:
+        return [
+            item.model_copy(update={"assets": _select_assets(item.assets, asset_keys)})
+            for item in items
+        ]
+    return list(items)
 
-    items: List[StacItem] = []
-    for feature in features:
-        if len(items) >= effective_limit:
-            break
-        item = _feature_to_item(feature, query_bbox=validated_bbox)
-        if item is not None:
-            items.append(item)
-    return items
+
+def _next_request(
+    payload: Dict[str, Any], *, current_body: Optional[Dict[str, Any]]
+) -> Optional[Tuple[str, str, Optional[Dict[str, Any]]]]:
+    """Return ``(method, href, body)`` for a search page's ``rel="next"`` link.
+
+    Follows the STAC API item-search paging link: ``method`` defaults to GET;
+    a POST link sends its ``body`` unchanged when ``merge`` is false (the
+    default) and merges it into ``current_body`` when ``merge`` is true.
+    Returns ``None`` when there is no usable next link.
+    """
+    for link in payload.get("links", []) or []:
+        if not isinstance(link, dict) or link.get("rel") != "next":
+            continue
+        href = link.get("href")
+        if not isinstance(href, str) or not href:
+            continue
+        method = str(link.get("method") or "GET").upper()
+        if method == "GET":
+            return "GET", href, None
+        if method == "POST":
+            link_body = link.get("body")
+            if not isinstance(link_body, dict):
+                link_body = {}
+            if link.get("merge") is True:
+                return "POST", href, {**(current_body or {}), **link_body}
+            return "POST", href, dict(link_body)
+    return None
+
+
+def _requested_page_limit(
+    method: str, url: str, body: Optional[Dict[str, Any]]
+) -> Optional[int]:
+    """The ``limit`` a page request asked for (POST body or GET query), if known."""
+    raw: Any = None
+    if method == "POST" and isinstance(body, dict):
+        raw = body.get("limit")
+    elif method == "GET":
+        import httpx
+
+        raw = httpx.URL(url).params.get("limit")
+        if isinstance(raw, str) and raw.isdigit():
+            raw = int(raw)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
+def _number_matched(payload: Dict[str, Any]) -> Optional[int]:
+    """The search's total match count (``numberMatched`` or ``context.matched``)."""
+    raw = payload.get("numberMatched")
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        context = payload.get("context")
+        raw = context.get("matched") if isinstance(context, dict) else None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
+def _select_assets(
+    item_assets: Dict[str, Dict[str, Any]], keys: List[str]
+) -> Dict[str, Dict[str, Any]]:
+    """The item's assets for ``keys``, in the requested order; missing keys skipped."""
+    return {key: item_assets[key] for key in keys if key in item_assets}
+
+
+def _summarize(item: StacItem, asset_keys: List[str]) -> StacItemSummary:
+    """Project a full :class:`StacItem` onto a :class:`StacItemSummary`."""
+    props = item.properties or {}
+    cloud = props.get("eo:cloud_cover")
+    if isinstance(cloud, bool) or not isinstance(cloud, (int, float)):
+        cloud = None
+    boa = props.get("earthsearch:boa_offset_applied")
+    if not isinstance(boa, bool):
+        boa = None
+    hrefs: Dict[str, str] = {}
+    for key, asset in _select_assets(item.assets, asset_keys).items():
+        href = asset.get("href") if isinstance(asset, dict) else None
+        if isinstance(href, str) and href:
+            hrefs[key] = href
+    w, s, e, n = item.bbox
+    return StacItemSummary(
+        id=item.id,
+        datetime=item.datetime,
+        cloud_cover=cloud,
+        bbox=(round(w, 4), round(s, 4), round(e, 4), round(n, 4)),
+        mgrs_tile=_extract_tile(item),
+        boa_offset_applied=boa,
+        hrefs=hrefs,
+    )
 
 
 class StacSourceStatus(BaseModel):
@@ -323,7 +563,7 @@ async def stac_search_multi(
     bbox: Tuple[float, float, float, float],
     datetime_range: Tuple[str, str],
     collections: Optional[List[str]] = None,
-    limit: int = MAX_ITEMS,
+    limit: int = DEFAULT_LIMIT,
     http: Optional[HttpClient] = None,
     endpoints: Optional[Dict[str, str]] = None,
     dedupe: str = "scene",
@@ -332,7 +572,9 @@ async def stac_search_multi(
 
     Queries each configured endpoint (Earth Search, Planetary Computer,
     CMR-STAC, Copernicus, USGS by default) in parallel through the shared
-    :class:`HttpClient`, then **round-robin merges** the matching items - taking
+    :class:`HttpClient`, each one paged by :func:`stac_search` up to ``limit``
+    (default :data:`DEFAULT_LIMIT`, 100; at most :data:`MAX_ITEMS`), then
+    **round-robin merges** the matching items - taking
     one item from each responding catalog in turn - de-duplicating and stopping
     at ``limit``. Round-robin (rather than filling in source order) ensures every
     reachable catalog is represented under a small ``limit``, instead of the
@@ -591,6 +833,7 @@ async def list_collections(
         scanned = 0
         while url is not None and scanned < MAX_COLLECTIONS:
             response = await client.get(url)
+            _raise_for_status(response, url=url)
             payload = _parse_json(response)
             raw = payload.get("collections")
             if not isinstance(raw, list):
@@ -846,9 +1089,195 @@ def _validate_and_cap_limit(limit: int) -> int:
     return min(limit, MAX_ITEMS)
 
 
+def _validate_max_cloud_coverage(value: Any) -> Optional[float]:
+    """Validate optional ``max_cloud_coverage`` as a percentage in ``[0, 100]``.
+
+    Same rules and messages as ``geo-commercial-imagery``'s parameter of the
+    same name.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(
+            "max_cloud_coverage must be a number between 0 and 100",
+            source=_SOURCE,
+            detail={"parameter": "max_cloud_coverage"},
+        )
+    fvalue = float(value)
+    if not math.isfinite(fvalue) or not (0.0 <= fvalue <= 100.0):
+        raise ValidationError(
+            "max_cloud_coverage must be between 0 and 100",
+            source=_SOURCE,
+            detail={"parameter": "max_cloud_coverage"},
+        )
+    return fvalue
+
+
+#: A sort field name: STAC property names such as ``eo:cloud_cover`` or
+#: ``properties.datetime``.
+_SORT_FIELD_RE = re.compile(r"^[A-Za-z0-9_.:\-]+$")
+
+#: Top-level item fields a STAC API sorts on without the ``properties.`` prefix.
+_TOP_LEVEL_SORT_FIELDS = ("id", "collection")
+
+
+def _parse_sortby(value: Any) -> Optional[List[Dict[str, str]]]:
+    """Map the agent-facing ``sortby`` string to the STAC POST ``sortby`` list.
+
+    ``"eo:cloud_cover,-datetime"`` becomes
+    ``[{"field": "properties.eo:cloud_cover", "direction": "asc"},
+    {"field": "properties.datetime", "direction": "desc"}]``. ``id`` and
+    ``collection`` pass through, ``properties.<name>`` is kept, and any other
+    name gets the ``properties.`` prefix (Earth Search answers HTTP 400 for an
+    unprefixed property name).
+    """
+    if value is None:
+        return None
+    hint = "e.g. 'eo:cloud_cover' or '-datetime'"
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(
+            "sortby must be a non-empty string of comma-separated field names, %s"
+            % hint,
+            source=_SOURCE,
+            detail={"parameter": "sortby"},
+        )
+    spec: List[Dict[str, str]] = []
+    for part in value.split(","):
+        token = part.strip()
+        direction = "asc"
+        if token[:1] in ("-", "+"):
+            direction = "desc" if token[0] == "-" else "asc"
+            token = token[1:].strip()
+        if not token:
+            raise ValidationError(
+                "sortby has an empty field name in %r, %s" % (value, hint),
+                source=_SOURCE,
+                detail={"parameter": "sortby"},
+            )
+        if not _SORT_FIELD_RE.match(token):
+            raise ValidationError(
+                "sortby field %r is not a valid field name, %s" % (token, hint),
+                source=_SOURCE,
+                detail={"parameter": "sortby"},
+            )
+        if token not in _TOP_LEVEL_SORT_FIELDS and not token.startswith("properties."):
+            token = "properties." + token
+        spec.append({"field": token, "direction": direction})
+    return spec
+
+
+def _validate_summary(value: Any) -> bool:
+    """Validate ``summary`` as a boolean."""
+    if not isinstance(value, bool):
+        raise ValidationError(
+            "summary must be true or false",
+            source=_SOURCE,
+            detail={"parameter": "summary"},
+        )
+    return value
+
+
+def _validate_assets(value: Any) -> Optional[List[str]]:
+    """Validate optional ``assets`` as a list of non-empty asset-key strings."""
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValidationError(
+            "assets must be a list of asset keys, e.g. ['red', 'nir', 'scl']",
+            source=_SOURCE,
+            detail={"parameter": "assets"},
+        )
+    keys: List[str] = []
+    for key in value:
+        if not isinstance(key, str) or not key.strip():
+            raise ValidationError(
+                "assets must contain only non-empty asset-key strings",
+                source=_SOURCE,
+                detail={"parameter": "assets"},
+            )
+        keys.append(key.strip())
+    return keys
+
+
+def _validate_page_size(value: Any) -> int:
+    """Validate the internal ``page_size`` as an integer in ``1..PAGE_SIZE_MAX``."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not (1 <= value <= PAGE_SIZE_MAX)
+    ):
+        raise ValidationError(
+            "page_size must be an integer between 1 and %d" % PAGE_SIZE_MAX,
+            source=_SOURCE,
+            detail={"parameter": "page_size"},
+        )
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Response parsing
 # ---------------------------------------------------------------------------
+
+
+#: Most characters of an upstream error description carried into a message.
+_UPSTREAM_DESCRIPTION_MAX = 300
+
+
+def _raise_for_status(response: Any, *, url: str) -> None:
+    """Raise a taxonomy error for an HTTP 4xx STAC response.
+
+    The shared :class:`~geo_common.http.HttpClient` returns 4xx responses other
+    than 401, 403 and 429 to the caller. Reading ``features`` from such an
+    error body would turn a rejected request into an empty result, so this
+    maps them: 400 and 422 -> :class:`ValidationError`, 404 ->
+    :class:`NotFoundError`, any other status >= 400 -> :class:`UpstreamError`.
+    The message carries the status and up to 300 characters of the catalog's
+    ``description``/``detail``/``message``/``code``.
+    """
+    status = getattr(response, "status_code", 200)
+    if not isinstance(status, int) or status < 400:
+        return
+    host = _host_label(url)
+    description = _upstream_description(response)
+    message = "%s rejected the request with HTTP %d" % (host, status)
+    if description:
+        message = "%s: %s" % (message, description)
+    detail = {"status_code": status, "url": url}
+    if status in (400, 422):
+        raise ValidationError(
+            message, source=host, detail=detail, original=description or None
+        )
+    if status == 404:
+        raise NotFoundError(
+            message, source=host, detail=detail, original=description or None
+        )
+    raise UpstreamError(
+        message, source=host, detail=detail, original=description or None
+    )
+
+
+def _upstream_description(response: Any) -> str:
+    """The catalog's error text from a 4xx body, at most 300 characters."""
+    text = ""
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - non-JSON error body
+        payload = None
+    if isinstance(payload, dict):
+        for key in ("description", "detail", "message", "code"):
+            value = payload.get(key)
+            if value:
+                text = value if isinstance(value, str) else str(value)
+                break
+    if not text:
+        try:
+            text = response.text or ""
+        except Exception:  # noqa: BLE001 - undecodable body
+            text = ""
+    text = " ".join(text.split())
+    if len(text) > _UPSTREAM_DESCRIPTION_MAX:
+        text = text[: _UPSTREAM_DESCRIPTION_MAX - 3] + "..."
+    return text
 
 
 def _normalize_datetime_bound(value: str, *, is_end: bool) -> str:
