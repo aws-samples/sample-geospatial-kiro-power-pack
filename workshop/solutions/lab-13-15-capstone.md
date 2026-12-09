@@ -114,7 +114,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"The alerts are concentrated in the western suburbs. Use the Power Pack to investigate: search for recent satellite imagery over that specific area and generate an embedding. Search for similar areas globally — is this a widespread pattern or localized?"*
 
-**Tools:** `geo-stac` (imagery) → `geo-foundation-models` `embed_assets` (or `lookup_embeddings` for real vectors) → `geo-embedding-search` `search_embeddings`.
+**Tools:** `geo-stac` (imagery) → `geo-foundation-models` `embed_assets` (or `lookup_embeddings` for real vectors) → `geo-embedding-search` `search_embeddings`. `embed_assets` has no `crs` parameter, so convert the area's lon/lat box to the scene's UTM CRS (EPSG:32613 for Denver) with `geo-ops` `transform_crs` and pass that as `window_bbox`; `lookup_embeddings` takes the lon/lat box.
 
 **Expected output:** the app reveals a pattern, the Power Pack investigates it, and, with real vectors, similarity search shows whether the western-suburb signal is widespread or localized among the stored embeddings — the analysis → investigation → insight feedback loop. Under the stand-in the similarities are about 0 and answer nothing.
 

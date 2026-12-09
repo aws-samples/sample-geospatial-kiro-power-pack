@@ -2,6 +2,8 @@
 
 Server: `geo-embedding-search` (`search_embeddings`) · Builds on the embedding index seeded in Lab 10. The default store is in memory, so that index exists only while the same `geo-embedding-search` server process runs (re-run Lab 10 Exercise 4 after a restart), unless `LANCEDB_URI` or `OPENSEARCH_URL` configures a durable store.
 
+`embed_assets` windows are in the file's CRS and the tool has no `crs` parameter: use a tile's `bbox_utm` from `exercises/07-embeddings/tile_locations.json`, or convert a lon/lat box with `geo-ops` `transform_crs`. `lookup_embeddings` takes lon/lat boxes.
+
 The default embedding backend is the `deterministic-local` stand-in, whose vectors carry **no landscape meaning**: any two different tiles score a similarity of about 0, so stand-in rankings are effectively random (if reproducible). The patterns below hold only for real vectors, such as the Clay v1.5 records from `lookup_embeddings` (June 2024 and June 2025).
 
 ## Exercise 1 — Search for similar landscapes
@@ -24,7 +26,7 @@ The default embedding backend is the `deterministic-local` stand-in, whose vecto
 
 **Prompt:** *"Generate embeddings for a grid of H3 cells across Denver at resolution 8. For each cell, find its nearest neighbors. Which cells are most UNLIKE their neighbors (highest distance to nearest match)?"*
 
-**Tools:** `geo-foundation-models` → `lookup_embeddings` for the area (real vectors, one record per scene or MajorTOM cell) or `embed_assets` per H3 cell box, then `geo-embedding-search` → `store_embedding` and `search_embeddings` per cell (nearest-neighbor similarity). The H3 cell ids and boxes come from code (`index_cell` per point, `h3.cell_to_boundary` for the box).
+**Tools:** `geo-foundation-models` → `lookup_embeddings` for the area (real vectors, one record per scene or MajorTOM cell) or `embed_assets` per H3 cell box, then `geo-embedding-search` → `store_embedding` and `search_embeddings` per cell (nearest-neighbor similarity). The H3 cell ids and boxes come from code (`index_cell` per point, `h3.cell_to_boundary` for the hexagon's vertices, which are lon/lat in `(lat, lng)` order). `lookup_embeddings` takes that lon/lat box as is. `embed_assets` reads `window_bbox` in the file's CRS and has no `crs` parameter, so convert each hexagon's box to the scene's UTM CRS first (EPSG:32613 for Denver), with `geo-ops` `transform_crs` or pyproj in code, and pass the bounds of the result; a lon/lat box fails with `window_bbox does not overlap asset`.
 
 **Expected output:** with real vectors, the outlier cells are the ones whose nearest match (other than themselves) is still far in embedding space — e.g. a park surrounded by dense urban, a construction site, or a lone industrial parcel. Low nearest-neighbor similarity = anomaly. Under the stand-in every cell looks like an outlier.
 
