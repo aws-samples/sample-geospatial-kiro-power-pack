@@ -8,7 +8,8 @@ workshop is driven by natural-language prompts to Kiro, each solution shows:
 - which **Power Pack MCP tool(s)** Kiro invokes,
 - a **representative expected output** (values vary slightly by live data and date).
 
-These are pre-downloaded to the EC2 instance at `C:\geoai-workshop\solutions\`.
+They ship in this repository under `workshop/solutions/`; the starter files are
+in `workshop/exercises/`.
 
 ## Contents
 
@@ -31,6 +32,16 @@ These are pre-downloaded to the EC2 instance at `C:\geoai-workshop\solutions\`.
 Where a lab hits live data (STAC APIs, public S3 COGs), exact scene IDs, cloud
 cover, and pixel values will differ from run to run. The solutions give the
 **shape** of a correct answer and representative magnitudes so you can tell a
-right result from a wrong one. Foundation-model tools use deterministic stand-ins,
-so embedding dimensionality and structure are stable even though the vectors are
-not real Clay inference.
+right result from a wrong one.
+
+The foundation-model tools (`embed_tile`, `embed_asset`, `embed_assets`,
+`detect_change`, `detect_change_from_assets`, `change_map`) default to the
+`deterministic-local` stand-in backend. It returns vectors of the right
+dimension (1024 for `Clay-v1.5`), and the same input always gives the same
+vector, but each vector is seeded from a hash of the pixels, so the values carry
+**no landscape meaning**: any two different tiles score a cosine similarity of
+about 0 and a `detect_change` of about 0.5. Similarity thresholds and rankings
+in labs 10-15 hold only for real vectors. `lookup_embeddings` returns real,
+published Clay v1.5 vectors for June 2024 and June 2025. A real-weight backend
+can also be configured (see `steering/embedding-change-detection.md` and
+`examples/custom-embedding-backend/`).

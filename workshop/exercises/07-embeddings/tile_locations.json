@@ -1,16 +1,18 @@
 {
-  "description": "Landscape tile locations for Lab 10 (generate satellite embeddings). Each tile is a small bbox over a distinct landscape type so embedding comparisons (Exercises 2-4) produce clear similarity differences. Feed these bboxes to geo-foundation-models embed_tile with bands B02, B03, B04, B08.",
+  "description": "Landscape tile locations for Lab 10 (generate satellite embeddings). Each tile is a small box over a distinct landscape type. To embed a tile, call geo-foundation-models embed_assets with the B02, B03, B04 and B08 hrefs of one Sentinel-2 scene that covers it (find one with geo-stac stac_search) and window_bbox set to the tile's bbox_utm. embed_assets windows are in the file's CRS and the tool has no crs parameter, so use bbox_utm (or convert bbox with geo-ops transform_crs to the scene's EPSG code). The default backend, deterministic-local, returns reproducible vectors with no landscape meaning; for real vectors, call lookup_embeddings with the lon/lat bbox (June 2024 or June 2025 only).",
   "crs": "EPSG:4326",
+  "crs_note": "crs applies to each tile's bbox (lon/lat). bbox_utm is the same box in the UTM zone named by epsg (computed with pyproj).",
+  "model": "Clay-v1.5",
   "embedding_dim": 1024,
-  "backend": "clay-v1.5-standin",
+  "backend": "deterministic-local",
   "bands": ["B02", "B03", "B04", "B08"],
   "tiles": [
-    { "label": "downtown_urban", "landscape": "urban", "bbox": [-105.00, 39.74, -104.98, 39.76] },
-    { "label": "rocky_mtn_forest", "landscape": "forest", "bbox": [-105.68, 40.34, -105.66, 40.36], "note": "Rocky Mountain National Park area." },
-    { "label": "lakewood_suburban", "landscape": "suburban", "bbox": [-105.09, 39.70, -105.07, 39.72] },
-    { "label": "phoenix_suburban", "landscape": "suburban", "bbox": [-112.10, 33.55, -112.08, 33.57], "note": "Cross-city suburban comparison (Exercise 3)." },
-    { "label": "city_park", "landscape": "park", "bbox": [-104.96, 39.74, -104.94, 39.76] },
-    { "label": "eastern_plains_ag", "landscape": "agricultural", "bbox": [-104.10, 39.70, -104.08, 39.72] },
-    { "label": "foothills_mountainous", "landscape": "mountainous", "bbox": [-105.30, 39.66, -105.28, 39.68] }
+    { "label": "downtown_urban", "landscape": "urban", "bbox": [-105.00, 39.74, -104.98, 39.76], "epsg": 32613, "bbox_utm": [500000, 4398900, 501714, 4401120] },
+    { "label": "rocky_mtn_forest", "landscape": "forest", "bbox": [-105.68, 40.34, -105.66, 40.36], "epsg": 32613, "bbox_utm": [442244, 4465704, 443959, 4467937], "note": "Rocky Mountain National Park area." },
+    { "label": "lakewood_suburban", "landscape": "suburban", "bbox": [-105.09, 39.70, -105.07, 39.72], "epsg": 32613, "bbox_utm": [492284, 4394463, 494000, 4396685] },
+    { "label": "phoenix_suburban", "landscape": "suburban", "bbox": [-112.10, 33.55, -112.08, 33.57], "epsg": 32612, "bbox_utm": [397882, 3712785, 399762, 3715022], "note": "Cross-city suburban comparison (Exercise 3). Phoenix is in UTM zone 12N, so its scenes and bbox_utm use EPSG:32612." },
+    { "label": "city_park", "landscape": "park", "bbox": [-104.96, 39.74, -104.94, 39.76], "epsg": 32613, "bbox_utm": [503426, 4398901, 505141, 4401122] },
+    { "label": "eastern_plains_ag", "landscape": "agricultural", "bbox": [-104.10, 39.70, -104.08, 39.72], "epsg": 32613, "bbox_utm": [577137, 4394848, 578874, 4397085] },
+    { "label": "foothills_mountainous", "landscape": "mountainous", "bbox": [-105.30, 39.66, -105.28, 39.68], "epsg": 32613, "bbox_utm": [474266, 4390059, 475988, 4392284] }
   ]
 }
