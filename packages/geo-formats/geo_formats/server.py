@@ -35,6 +35,7 @@ from geo_common.server import BaseGeoServer
 
 from geo_formats.cog import to_cog as _to_cog
 from geo_formats.geoparquet import to_geoparquet as _to_geoparquet
+from geo_formats.hrefs import HrefPolicy
 from geo_formats.models import FeatureCollection, FormatResult, FormatValidity
 from geo_formats.validate import validate_format as _validate_format
 
@@ -55,7 +56,7 @@ class GeoFormatsServer(BaseGeoServer):
 
     pillar = "B"
     server_name = "geo-formats"
-    version = "0.2.0"
+    version = "0.3.0"
 
     #: Both AWS keys are Optional: local file I/O works without them, while
     #: reading or writing cloud-optimized outputs on S3 can supply them
@@ -90,11 +91,17 @@ class GeoFormatsServer(BaseGeoServer):
         (
             "validate_format",
             "Validate that an output is a well-formed Cloud-Optimized GeoTIFF "
-            "or GeoParquet.",
+            "or GeoParquet. Reads regular local files, s3:// anonymously, and "
+            "public http(s) URLs (downloaded, size-capped); other schemes are "
+            "refused.",
         ),
     )
 
     def __init__(self, http: Optional[HttpClient] = None) -> None:
+        # Operator settings for validate_format hrefs; a malformed
+        # GEO_FORMATS_USE_AWS_CREDENTIALS, GEO_FORMATS_MAX_DOWNLOAD_BYTES or
+        # GEO_ALLOW_PRIVATE_HOSTS fails startup here.
+        self.href_policy = HrefPolicy.from_env(source=self.server_name)
         super().__init__(http=http)
         self.register_tool("to_cog", self.to_cog)
         self.register_tool("to_geoparquet", self.to_geoparquet)
@@ -155,9 +162,25 @@ class GeoFormatsServer(BaseGeoServer):
             raise self.map_error(exc, source=self.server_name) from exc
 
     async def validate_format(self, *, href: str, fmt: str) -> FormatValidity:
-        """Validate that ``href`` is a well-formed instance of ``fmt``."""
+        """Validate that ``href`` is a well-formed instance of ``fmt``.
+
+        ``fmt`` is ``COG`` or ``GeoParquet``. ``href`` may be:
+
+        * a local path or ``file://`` URI naming a regular file (directories,
+          devices, FIFOs and sockets are not read);
+        * ``s3://<bucket>/<key>``, read anonymously unless the operator sets
+          ``GEO_FORMATS_USE_AWS_CREDENTIALS=true``;
+        * an ``http(s)://`` URL, downloaded first (at most
+          ``GEO_FORMATS_MAX_DOWNLOAD_BYTES``, default 512 MiB) and refused for
+          loopback, link-local and private hosts unless listed in
+          ``GEO_ALLOW_PRIVATE_HOSTS``.
+
+        Other schemes (``gs://``, ``az://``, ``hdfs://`` ...) are refused.
+        """
         try:
-            return _validate_format(href, fmt, source=self.server_name)
+            return _validate_format(
+                href, fmt, source=self.server_name, policy=self.href_policy
+            )
         except GeoError:
             raise
         except Exception as exc:  # pragma: no cover - defensive catch-all
