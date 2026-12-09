@@ -30,7 +30,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Local, embedded, durable vector store (no server to run).
-lancedb = ["lancedb>=0.5", "pyarrow>=14"]
+lancedb = ["lancedb>=0.5", "pyarrow>=14.0.1"]
 # Client for a managed/hosted OpenSearch (e.g. Amazon OpenSearch Service); the
 # engine runs as a managed service, not locally.
 opensearch = ["opensearch-py>=2.4,<4"]
