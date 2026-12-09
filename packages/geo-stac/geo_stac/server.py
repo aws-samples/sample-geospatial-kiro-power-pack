@@ -41,6 +41,11 @@ from geo_common.models import (
 )
 from geo_common.server import BaseGeoServer
 
+from geo_stac._netguard import (
+    AddressPolicy,
+    GuardedAsyncTransport,
+    positive_int_from_env,
+)
 from geo_stac.search import (
     DEFAULT_LIMIT,
     DEFAULT_STAC_API_URL,
@@ -54,7 +59,19 @@ from geo_stac.search import (
     stac_search_multi,
 )
 
-__all__ = ["GeoStacServer", "main"]
+__all__ = [
+    "DEFAULT_MAX_RESPONSE_BYTES",
+    "GeoStacServer",
+    "MAX_RESPONSE_BYTES_ENV",
+    "main",
+]
+
+#: Operator setting for the largest decoded response body the default client
+#: reads from a catalog.
+MAX_RESPONSE_BYTES_ENV = "GEO_STAC_MAX_RESPONSE_BYTES"
+
+#: 32 MiB. A 100-item Earth Search Sentinel-2 page is about 2.1 MB.
+DEFAULT_MAX_RESPONSE_BYTES = 33_554_432
 
 
 class GeoStacServer(BaseGeoServer):
@@ -64,6 +81,16 @@ class GeoStacServer(BaseGeoServer):
     :class:`~geo_common.http.HttpClient` so all outbound STAC API calls inherit
     the Power Pack's retry/backoff/rate-limit behavior, and maps every
     wrapped-source failure onto the shared ``Error_Taxonomy``.
+
+    ``list_collections`` takes an agent-supplied ``api_url``, so the default
+    client refuses hosts that are or resolve to loopback, link-local
+    (including instance metadata), private or reserved addresses, checked
+    against the address actually connected to. An operator who runs a catalog
+    internally lists those hosts or networks in ``GEO_ALLOW_PRIVATE_HOSTS``.
+    The default client also treats a response whose decoded body is larger
+    than ``GEO_STAC_MAX_RESPONSE_BYTES`` (default 32 MiB) as an upstream
+    error. A malformed value in either variable fails startup. An injected
+    ``http`` client is used as given.
     """
 
     pillar = "A"
@@ -100,7 +127,27 @@ class GeoStacServer(BaseGeoServer):
         http: Optional[HttpClient] = None,
         *,
         api_url: str = DEFAULT_STAC_API_URL,
+        max_response_bytes: Optional[int] = None,
     ) -> None:
+        # Resolved first, so a malformed GEO_STAC_MAX_RESPONSE_BYTES or
+        # GEO_ALLOW_PRIVATE_HOSTS fails the server at startup with a
+        # ValidationError naming the variable.
+        if max_response_bytes is None:
+            max_response_bytes = positive_int_from_env(
+                MAX_RESPONSE_BYTES_ENV,
+                DEFAULT_MAX_RESPONSE_BYTES,
+                source=self.server_name,
+            )
+        self.max_response_bytes = max_response_bytes
+        if http is None:
+            http = HttpClient(
+                transport=GuardedAsyncTransport(
+                    AddressPolicy.from_env(source=self.server_name),
+                    source=self.server_name,
+                    max_response_bytes=max_response_bytes,
+                    limit_name=MAX_RESPONSE_BYTES_ENV,
+                )
+            )
         super().__init__(http=http)
         self.api_url = api_url
         self.register_tool("stac_search", self.stac_search)
@@ -203,7 +250,9 @@ class GeoStacServer(BaseGeoServer):
 
         Paging: the tool requests at most 100 items per page and follows the
         catalog's next links until ``limit`` items are collected (default 100,
-        at most 1,000) or the catalog has no more matches.
+        at most 1,000) or the catalog has no more matches. A next link to
+        another scheme, host or port, or more than ``ceil(limit / 100) + 2``
+        pages, is an ``upstream`` error, never a truncated result.
 
         Filters and order:
 
@@ -320,6 +369,12 @@ class GeoStacServer(BaseGeoServer):
         catalog, both/neither of ``catalog``/``api_url``, or a non-positive
         ``limit`` raises a ``ValidationError`` before any network call;
         source failures map onto the shared ``Error_Taxonomy``.
+
+        ``api_url`` hosts that are or resolve to loopback, link-local, private
+        or reserved addresses are refused with a ``validation`` error unless
+        the operator lists them in ``GEO_ALLOW_PRIVATE_HOSTS``. A catalog's
+        4xx error text is quoted only for the known catalogs; other hosts get
+        the HTTP status only.
         """
         try:
             return await list_collections(
