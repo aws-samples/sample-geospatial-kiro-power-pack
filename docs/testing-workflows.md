@@ -154,7 +154,7 @@ The four MVP servers (`geo-ops`, `geo-stac`, `geo-vector`,
 > stub; the separate `lookup_embeddings` tool retrieves *real* Clay v1.5 (1024-d)
 > from the open LGND/Source Cooperative dataset (different vector space, not
 > comparable). `lookup_embeddings` reads large cloud GeoParquet (best in-region,
-> can take minutes and about 1-2 GiB of memory) and is not a quick-acceptance
+> can take minutes and about 500 MiB of memory) and is not a quick-acceptance
 > prompt. Its reader, pyarrow, is installed by default; no extra is needed.
 
 ### Phase 2 — pure-compute expansion (local, no credentials)
