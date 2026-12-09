@@ -50,9 +50,13 @@ when the triggering file no longer matches.
    statistics (default: `min`, `max`, `mean`, `sum`, `count`; `std` is also
    supported as an opt-in population standard deviation).
 2. **Align CRS.** Compare the raster CRS and the zones CRS. If they differ,
-   reproject the zones to the raster CRS with
+   either pass the zones' CRS as `crs` (e.g. `crs="EPSG:4326"` for lon/lat
+   GeoJSON) to `zonal_statistics`/`zonal_band_math`, which transforms the
+   zones to the raster CRS, or reproject the zones yourself with
    `geo-ops.transform_crs(geometry=..., src_crs=zones_crs, dst_crs=raster_crs)`
-   before any overlap is computed. Never assume the CRSs already match.
+   before any overlap is computed. Without `crs` the zones must already be in
+   the raster CRS; there is no EPSG:4326 default. Never assume the CRSs
+   already match.
 3. **Reduce zone complexity before you call.** A statistic is only as light as
    the geometry you pass. If a zone perimeter has hundreds/thousands of vertices
    (a detailed watershed, admin boundary, or fire perimeter), the inline
@@ -63,20 +67,28 @@ when the triggering file no longer matches.
    bounding box only when a coarse zone is acceptable. Where the tools accept a
    path/href, prefer referencing the geometry by location over inlining it.
 4. **Compute zonal statistics.** Call
-   `geo-raster.zonal_statistics(raster_href=..., zones=..., stats=[...])` to get
-   one `ZoneStat` per zone (Requirement 8.7). **Multi-asset index case:** when
+   `geo-raster.zonal_statistics(raster_href=..., zones=..., stats=[...],
+   crs=...)` to get one `ZoneStat` per zone (Requirement 8.7): `zone_id`,
+   `statistics` (the requested names), `no_data`, and a `hint` when one
+   applies. **Multi-asset index case:** when
    the index you want to summarize (NDVI/NDWI/SAVI/EVI/NBR/…) lives across
    *separate single-band COGs* — as on Earth Search, where each band is its own
    `.tif` — there is no pre-made index raster to point `zonal_statistics` at.
    Use `geo-raster.zonal_band_math(assets={"B08": ".../B08.tif", "B04":
-   ".../B04.tif"}, expression="(B08-B04)/(B08+B04)", zones=..., stats=[...])`,
-   which computes the true per-pixel index over the zones' window and reduces it
-   per zone in one call. The zones must already be in the assets' CRS.
+   ".../B04.tif"}, expression="(B08-B04)/(B08+B04)", zones=..., stats=[...],
+   crs=...)`, which computes the true per-pixel index over the zones' window
+   and reduces it per zone in one call. Tokens are `B<n>` or `B<n><letter>`
+   (e.g. `B8A`). The zones are in the assets' CRS unless `crs` names theirs.
+   The asset files must share one pixel grid: geo-raster doesn't resample, so
+   for Sentinel-2 SWIR indices (NBR, NDMI, NDBI) pair the 20 m bands (B8A with
+   B11 or B12), not the 10 m B08; mixing resolutions is a validation error.
 5. **Handle no-data zones.** For any zone with no overlapping raster cells,
    confirm a no-data indication (e.g. `None`-valued statistics) is returned for
    that zone while every other zone still receives its statistics
    (Requirement 8.8). Do not drop or fail the whole request because one zone is
-   empty.
+   empty. When every zone is `no_data` and each result carries a `hint`, the
+   zones looked like lon/lat on a projected raster: the hint names the
+   raster's CRS, so re-run with `crs="EPSG:4326"` (or transform the zones).
 6. **Emit GeoParquet.** Write the per-zone results as GeoParquet via
    `geo-formats.to_geoparquet(...)`, preserving the zone identifier, the
    computed statistics, and the no-data flags (Requirement 12.3).

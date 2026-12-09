@@ -19,9 +19,10 @@ only the pixels needed, analyzes them, and reports full provenance.
 - Provider tools: `geo-stac.list_collections`, `geo-stac.stac_search`,
   `geo-raster.read_window`,
   `geo-raster.band_math`, plus an analysis tool
-  (`geo-foundation-models.embed_tile`, `geo-raster.zonal_statistics`, ...)
-- Requirements: 7.1 (STAC search ≤30s, assets + spatio-temporal metadata, cap
-  1000), 7.2 (windowed read returns only in-window pixels, no full-asset copy),
+  (`geo-foundation-models.embed_tile`, `geo-raster.zonal_statistics`,
+  `geo-raster.zonal_band_math`, ...)
+- Requirements: 7.1 (STAC search ≤30s, assets + spatio-temporal metadata,
+  paged up to `limit`: default 100, cap 1000), 7.2 (windowed read returns only in-window pixels, no full-asset copy),
   7.12 (validation of bbox / time range), 4.4 (provenance by source id),
   4.7 / 4.8 (partial labeling under degradation)
 - Related skills: `stac-metadata`, `cloud-optimized-formats`, `tool-selection`
@@ -57,17 +58,38 @@ no longer matches.
    before searching (Requirement 7.12).
 2. **Search the catalog.** Call
    `geo-stac.stac_search(bbox=..., datetime_range=..., collections=...,
-   limit<=1000)`. Expect results within 30s, each item carrying its asset
-   references and spatio-temporal metadata; the response is capped at 1,000
-   items (Requirement 7.1).
+   max_cloud_coverage=..., sortby=..., limit=...)`. The tool pages through the
+   catalog (at most 100 items per request) up to `limit` (default 100, at most
+   1,000 items). Filter cloud cover in the catalog with `max_cloud_coverage`
+   (a percentage, 0-100 inclusive) and order with `sortby` (e.g.
+   `"eo:cloud_cover"` for least cloudy first, `"-datetime"` for newest
+   first); CQL2 filters aren't supported. A full Earth Search item is about
+   21 KB, so for more than a few items pass `summary=true` with `assets=[...]`
+   (e.g. `["red", "nir"]`) to get compact items (`id`, `datetime`,
+   `cloud_cover`, `bbox`, `mgrs_tile`, `boa_offset_applied`, `hrefs`). Expect
+   results within 30s, each item carrying its asset references and
+   spatio-temporal metadata (Requirement 7.1). A catalog rejection (HTTP 4xx,
+   e.g. a timestamp without a time zone) is an error, not an empty result.
 3. **Select assets.** Filter the returned items to the assets you need (e.g. by
    band, cloud cover, or platform) using their STAC metadata. Record which
    item/asset ids you selected.
 4. **Windowed read.** For each selected asset call
-   `geo-raster.read_window(asset_href=..., window=AOI, bands=...)` so only the
-   pixels inside the area of interest are transferred — never copy the full
-   asset to local storage (Requirements 7.2, 12.1). Apply
-   `geo-raster.band_math` for indices (NDVI/NDWI/NBR) when needed.
+   `geo-raster.read_window(asset_href=..., window={"bbox": AOI}, bands=...)` so
+   only the pixels inside the area of interest are transferred — never copy
+   the full asset to local storage (Requirements 7.2, 12.1). The window `bbox`
+   is in the file's CRS (UTM metres for Sentinel-2) unless the window names its
+   `crs` (e.g. `{"bbox": [...], "crs": "EPSG:4326"}`), which has the box
+   transformed; there is no default CRS, and a lon/lat box without `crs` on a
+   projected file is rejected. One response holds at most 262,144 values
+   (width × height × bands; set by `GEO_RASTER_MAX_WINDOW_VALUES`), about
+   512 × 512 pixels of one band. Apply `geo-raster.band_math` for indices
+   (NDVI/NDWI/NBR) when needed: with `asset_href`, `B<n>` is band n of that
+   file; for catalogs that store one band per file, such as Earth Search, bind
+   each token to its own file with `assets={"B08": <nir href>, "B04": <red
+   href>}`. The files must share one pixel grid (there is no resampling, so
+   pair 20 m bands such as B8A with B11 or B12). For statistics over an area
+   larger than the budget, use `geo-raster.zonal_band_math` (or
+   `zonal_statistics`) instead of reading pixels.
 5. **Analyze.** Run the analysis step on the windowed data — for example
    `geo-foundation-models.embed_tile` for embeddings or
    `geo-raster.zonal_statistics` for summaries — keeping discover → process →
