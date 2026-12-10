@@ -3,9 +3,8 @@
 This module holds :func:`to_geoparquet`, the engine behind ``geo-formats``'s
 ``to_geoparquet`` MCP tool. It accepts a vector dataset — either an in-memory
 GeoJSON :class:`~geo_formats.models.FeatureCollection` (or equivalent mapping),
-a local path to an existing ``.geojson``/``.parquet`` source, or a **remote
-href** (``s3://``, ``gs://``, ``https://`` …) when the optional ``remote`` extra
-is installed — and writes a **GeoParquet** file to ``dst_href`` via GeoPandas
+a local path to an existing ``.geojson``/``.parquet`` source, or an
+``s3://`` / ``https://`` href — and writes a **GeoParquet** file to ``dst_href`` via GeoPandas
 (which embeds the GeoParquet ``geo`` metadata and stores geometries as WKB).
 
 Accepting a path/href (not just inline features) lets a large vector produced by
@@ -14,6 +13,14 @@ an earlier step be referenced by location instead of pasted inline.
 The conversion is exact: converting a vector dataset to GeoParquet and reading
 it back preserves the feature count, the geometries coordinate-for-coordinate,
 and every attribute value (design Property 3 / Requirements 12.3, 15.4).
+
+Path and href sources follow :mod:`geo_formats.hrefs` (security review
+0-P1): a local source must be a regular file, an ``s3://`` object is read
+anonymously unless the operator opts in, and an ``http(s)://`` URL is
+downloaded through the address guard, each capped at
+``GEO_FORMATS_MAX_DOWNLOAD_BYTES``. Other schemes (``gs://``, ``az://`` …)
+are refused. The output is a local path (an existing one must be a regular
+file) or ``s3://<bucket>/<key>``.
 
 Failure handling mirrors :mod:`geo_formats.cog` and the cloud-optimized-formats
 contract (Requirement 12.7): a write failure aborts, removes any partial output
@@ -28,8 +35,11 @@ import json
 import os
 from typing import Any, Dict, List, Optional, Union
 
+import httpx
+
 from geo_common.errors import GeoError, UpstreamError, ValidationError
 
+from geo_formats.hrefs import HrefPolicy, classify_destination, source_copy
 from geo_formats.models import FeatureCollection, FormatResult
 
 __all__ = ["to_geoparquet", "DEFAULT_CRS"]
@@ -49,14 +59,17 @@ def to_geoparquet(
     *,
     crs: Optional[str] = None,
     source: str = "geo-formats",
+    policy: Optional[HrefPolicy] = None,
+    transport: Optional[httpx.BaseTransport] = None,
 ) -> FormatResult:
     """Convert a vector dataset ``src`` to GeoParquet at ``dst_href`` (Req 8.5).
 
     ``src`` may be a :class:`FeatureCollection` (or a GeoJSON
     ``FeatureCollection`` mapping), or a path/href to an existing ``.parquet``
-    or ``.geojson``/``.json`` file — local, or a remote ``s3://``/``gs://``/
-    ``https://`` object with the optional ``geo-formats[remote]`` extra. The
-    written file is a valid
+    or ``.geojson``/``.json`` file — a regular local file, an ``s3://``
+    object (read anonymously unless the operator opts in) or a public
+    ``http(s)://`` URL (downloaded through the address guard). The written
+    file is a valid
     GeoParquet (geometry stored as WKB with embedded ``geo`` metadata) whose
     round-trip preserves feature count, geometries, and attributes exactly
     (Property 3).
@@ -65,6 +78,10 @@ def to_geoparquet(
     :class:`~geo_common.errors.ValidationError` for malformed input, and (after
     removing any partial output) an :class:`~geo_common.errors.UpstreamError`
     if writing the GeoParquet fails (Requirement 12.7).
+
+    ``policy`` (default :meth:`HrefPolicy.from_env`) and ``transport``
+    (tests only) apply to a path/href ``src`` as in
+    :func:`geo_formats.cog.to_cog`.
     """
     if not dst_href:
         raise ValidationError(
@@ -72,16 +89,23 @@ def to_geoparquet(
             detail={"parameter": "dst_href"},
         )
 
-    gdf = _to_geodataframe(src, crs=crs, source=source)
+    dst_kind, dst_target = classify_destination(
+        dst_href, parameter="dst_href", source=source
+    )
+    if isinstance(src, str) and policy is None:
+        policy = HrefPolicy.from_env(source=source)
+    gdf = _to_geodataframe(
+        src, crs=crs, source=source, policy=policy, transport=transport
+    )
 
-    existed_before = os.path.exists(dst_href)
+    existed_before = os.path.exists(dst_target)
     try:
-        gdf.to_parquet(dst_href)
+        gdf.to_parquet(dst_target)
     except GeoError:
-        _remove_partial(dst_href, existed_before=existed_before)
+        _remove_partial(dst_target, existed_before=existed_before)
         raise
     except Exception as exc:
-        _remove_partial(dst_href, existed_before=existed_before)
+        _remove_partial(dst_target, existed_before=existed_before)
         raise UpstreamError(
             "failed to write GeoParquet to %r: %s"
             % (dst_href, str(exc) or type(exc).__name__),
@@ -90,7 +114,11 @@ def to_geoparquet(
             original=str(exc) or type(exc).__name__,
         ) from exc
 
-    size_bytes = os.path.getsize(dst_href) if os.path.exists(dst_href) else None
+    size_bytes = (
+        os.path.getsize(dst_target)
+        if dst_kind == "local" and os.path.exists(dst_target)
+        else None
+    )
     attribute_columns = [c for c in gdf.columns if c != gdf.geometry.name]
     return FormatResult(
         href=dst_href,
@@ -105,13 +133,22 @@ def to_geoparquet(
     )
 
 
-def _to_geodataframe(src: SourceType, *, crs: Optional[str], source: str):
+def _to_geodataframe(
+    src: SourceType,
+    *,
+    crs: Optional[str],
+    source: str,
+    policy: Optional[HrefPolicy] = None,
+    transport: Optional[httpx.BaseTransport] = None,
+):
     """Build a GeoDataFrame from the accepted ``src`` forms."""
     import geopandas as gpd
 
     # A path to an existing dataset.
     if isinstance(src, str):
-        return _read_path(src, source=source)
+        if policy is None:
+            policy = HrefPolicy.from_env(source=source)
+        return _read_path(src, source=source, policy=policy, transport=transport)
 
     # A pydantic FeatureCollection or a GeoJSON mapping.
     if isinstance(src, FeatureCollection):
@@ -166,105 +203,80 @@ def _materialize_features(features: List[Dict[str, Any]], *, source: str):
     return geometries, records
 
 
-#: URI schemes read from remote object stores (via the optional ``remote`` extra)
-#: rather than the local filesystem.
-_REMOTE_SCHEMES = ("s3://", "gs://", "gcs://", "http://", "https://", "az://", "abfs://")
-
-
-def _is_remote(path: str) -> bool:
-    """Whether ``path`` is a remote object-store/URL href rather than a local path."""
-    lowered = path.lower()
-    return any(lowered.startswith(scheme) for scheme in _REMOTE_SCHEMES)
+_VECTOR_SUFFIXES = (".parquet", ".geojson", ".json")
 
 
 def _extension(path: str) -> str:
-    """Lowercased file extension of ``path``, ignoring any URL query string."""
+    """Lowercased ``path``, ignoring any URL query string (for suffix checks)."""
     return path.split("?", 1)[0].lower()
 
 
-def _read_path(path: str, *, source: str):
+def _read_path(
+    path: str,
+    *,
+    source: str,
+    policy: HrefPolicy,
+    transport: Optional[httpx.BaseTransport] = None,
+):
     """Read an existing ``.parquet``/``.geojson``/``.json`` source (local or remote).
 
-    Local paths are read directly. Remote hrefs (``s3://``, ``gs://``,
-    ``https://`` …) are read via geopandas/fsspec, which needs the optional
-    ``remote`` extra (``geo-formats[remote]``); a missing backend raises a clear
-    validation error telling the caller what to install.
+    :func:`~geo_formats.hrefs.source_copy` decides what may be read: a local
+    path must be a regular file, and an ``s3://`` or ``http(s)://`` source is
+    copied to a temporary file first (anonymous S3 unless the operator opts
+    in, guarded HTTP, size-capped). Other schemes are refused.
     """
-    if _is_remote(path):
-        return _read_remote(path, source=source)
-
-    import geopandas as gpd
-
-    if not os.path.exists(path):
-        raise ValidationError(
-            "source path %r does not exist" % path, source=source,
-            detail={"parameter": "src", "src": path},
-        )
     lower = _extension(path)
-    try:
-        if lower.endswith(".parquet"):
-            return gpd.read_parquet(path)
-        if lower.endswith(".geojson") or lower.endswith(".json"):
-            with open(path, "r", encoding="utf-8") as fh:
-                mapping = json.load(fh)
-            return _to_geodataframe(mapping, crs=None, source=source)
-    except GeoError:
-        raise
-    except Exception as exc:
-        raise ValidationError(
-            "could not read vector source %r: %s"
-            % (path, str(exc) or type(exc).__name__),
-            source=source,
-            detail={"parameter": "src", "src": path},
-            original=str(exc) or type(exc).__name__,
-        ) from exc
-    raise ValidationError(
-        "unsupported source extension for %r (expected .parquet/.geojson/.json)"
-        % path,
-        source=source,
-        detail={"parameter": "src", "src": path},
-    )
-
-
-def _read_remote(path: str, *, source: str):
-    """Read a remote vector href via geopandas/fsspec (optional ``remote`` extra)."""
-    import geopandas as gpd
-
-    lower = _extension(path)
-    if not (lower.endswith(".parquet") or lower.endswith(".geojson") or lower.endswith(".json")):
+    if not lower.endswith(_VECTOR_SUFFIXES):
+        if _is_missing_local(path):
+            raise ValidationError(
+                "source path %r does not exist" % path, source=source,
+                detail={"parameter": "src", "src": path},
+            )
         raise ValidationError(
             "unsupported source extension for %r (expected .parquet/.geojson/.json)"
             % path,
             source=source,
             detail={"parameter": "src", "src": path},
         )
+    if _is_missing_local(path):
+        raise ValidationError(
+            "source path %r does not exist" % path, source=source,
+            detail={"parameter": "src", "src": path},
+        )
+    with source_copy(
+        path, parameter="src", policy=policy, source=source, transport=transport
+    ) as local:
+        return _read_local(local, href=path, source=source)
+
+
+def _is_missing_local(path: str) -> bool:
+    """Whether ``path`` is a plain local path that does not exist."""
+    import urllib.parse
+
+    scheme = urllib.parse.urlsplit(path).scheme
+    return (not scheme or len(scheme) == 1) and not os.path.lexists(path)
+
+
+def _read_local(local: str, *, href: str, source: str):
+    """Read the local copy ``local`` of ``href`` into a GeoDataFrame."""
+    import geopandas as gpd
+
+    lower = _extension(href)
     try:
         if lower.endswith(".parquet"):
-            return gpd.read_parquet(path)
-        import fsspec  # local import: only needed for remote text reads
-
-        with fsspec.open(path, "r") as fh:
+            return gpd.read_parquet(local)
+        with open(local, "r", encoding="utf-8") as fh:
             mapping = json.load(fh)
         return _to_geodataframe(mapping, crs=None, source=source)
     except GeoError:
         raise
-    except ImportError as exc:
-        raise ValidationError(
-            "reading a remote source %r needs the optional 'remote' extra "
-            "(install geo-formats[remote]); missing backend: %s"
-            % (path, getattr(exc, "name", None) or str(exc)),
-            source=source,
-            detail={"parameter": "src", "src": path},
-            original=str(exc),
-        ) from exc
     except Exception as exc:
+        text = (str(exc) or type(exc).__name__).replace(local, href)
         raise ValidationError(
-            "could not read remote vector source %r: %s "
-            "(remote reads need geo-formats[remote] and valid credentials)"
-            % (path, str(exc) or type(exc).__name__),
+            "could not read vector source %r: %s" % (href, text),
             source=source,
-            detail={"parameter": "src", "src": path},
-            original=str(exc) or type(exc).__name__,
+            detail={"parameter": "src", "src": href},
+            original=text,
         ) from exc
 
 

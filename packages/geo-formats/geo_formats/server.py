@@ -81,12 +81,14 @@ class GeoFormatsServer(BaseGeoServer):
             "to_cog",
             "Convert a raster to a Cloud-Optimized GeoTIFF (internally tiled, "
             "with overviews) preserving pixels exactly, including nodata "
-            "(GDAL/rasterio).",
+            "(GDAL/rasterio). Reads regular local files, s3:// anonymously and "
+            "public http(s) URLs (downloaded, size-capped).",
         ),
         (
             "to_geoparquet",
             "Convert a vector dataset to GeoParquet, preserving feature count, "
-            "geometries, and attributes exactly (GeoPandas).",
+            "geometries, and attributes exactly (GeoPandas). Path sources may be "
+            "regular local files, s3:// (anonymous) or public http(s) URLs.",
         ),
         (
             "validate_format",
@@ -98,7 +100,7 @@ class GeoFormatsServer(BaseGeoServer):
     )
 
     def __init__(self, http: Optional[HttpClient] = None) -> None:
-        # Operator settings for validate_format hrefs; a malformed
+        # Operator settings for the hrefs all three tools read; a malformed
         # GEO_FORMATS_USE_AWS_CREDENTIALS, GEO_FORMATS_MAX_DOWNLOAD_BYTES or
         # GEO_ALLOW_PRIVATE_HOSTS fails startup here.
         self.href_policy = HrefPolicy.from_env(source=self.server_name)
@@ -120,6 +122,17 @@ class GeoFormatsServer(BaseGeoServer):
     ) -> FormatResult:
         """Convert ``src_href`` to a Cloud-Optimized GeoTIFF at ``dst_href``.
 
+        ``src_href`` may be a local path or ``file://`` URI naming a regular
+        file, ``s3://<bucket>/<key>`` (read anonymously unless the operator sets
+        ``GEO_FORMATS_USE_AWS_CREDENTIALS=true``), or a public ``http(s)://``
+        URL (downloaded first, at most ``GEO_FORMATS_MAX_DOWNLOAD_BYTES``,
+        default 512 MiB; loopback, link-local and private hosts are refused
+        unless listed in ``GEO_ALLOW_PRIVATE_HOSTS``). It is opened as GeoTIFF,
+        PNG, JPEG, Erdas Imagine (HFA), Arc/Info ASCII grid, BMP or GIF; VRT,
+        WMS, JPEG 2000 and other formats are refused. ``dst_href`` is a local
+        path (an existing one must be a regular file) or ``s3://<bucket>/<key>``,
+        written with the host's AWS credentials.
+
         Validation errors for malformed/unreadable input propagate unchanged;
         on a write failure the conversion aborts, removes any partial output,
         and raises a taxonomy error (Requirement 12.7). Any other unexpected
@@ -127,7 +140,11 @@ class GeoFormatsServer(BaseGeoServer):
         """
         try:
             return _to_cog(
-                src_href, dst_href, overviews=overviews, source=self.server_name
+                src_href,
+                dst_href,
+                overviews=overviews,
+                source=self.server_name,
+                policy=self.href_policy,
             )
         except GeoError:
             raise
@@ -144,18 +161,24 @@ class GeoFormatsServer(BaseGeoServer):
 
         ``src`` accepts any of: an inline GeoJSON ``FeatureCollection`` (features
         with geometry + properties), an equivalent GeoJSON mapping, or a **path
-        or href to an existing ``.geojson``/``.json`` or ``.parquet`` file** —
-        local, or a remote ``s3://``/``gs://``/``https://`` object with the
-        optional ``geo-formats[remote]`` extra (fsspec/s3fs). So a large vector
-        produced by an earlier step can be referenced by location instead of
-        pasted inline.
+        or href to an existing ``.geojson``/``.json`` or ``.parquet`` file**: a
+        regular local file, ``s3://<bucket>/<key>`` (read anonymously unless the
+        operator sets ``GEO_FORMATS_USE_AWS_CREDENTIALS=true``) or a public
+        ``http(s)://`` URL (downloaded through the address guard, at most
+        ``GEO_FORMATS_MAX_DOWNLOAD_BYTES``). Other schemes (``gs://``,
+        ``az://`` ...) are refused. So a large vector produced by an earlier
+        step can be referenced by location instead of pasted inline.
+        ``dst_href`` is a local path (an existing one must be a regular file) or
+        ``s3://<bucket>/<key>``, written with the host's AWS credentials.
 
         Validation errors for malformed input propagate unchanged; on a write
         failure the conversion aborts, removes any partial output, and raises a
         taxonomy error (Requirement 12.7).
         """
         try:
-            return _to_geoparquet(src, dst_href, source=self.server_name)
+            return _to_geoparquet(
+                src, dst_href, source=self.server_name, policy=self.href_policy
+            )
         except GeoError:
             raise
         except Exception as exc:  # pragma: no cover - defensive catch-all
