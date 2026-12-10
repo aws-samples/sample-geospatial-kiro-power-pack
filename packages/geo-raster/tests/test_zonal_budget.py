@@ -1,6 +1,6 @@
 """Zonal value budget for ``zonal_statistics`` and ``zonal_band_math`` (18-P1).
 
-The union window of the zones may hold at most 16,777,216 pixels by default,
+The union window of the zones may hold at most 4,194,304 pixels by default,
 overridable with ``GEO_RASTER_MAX_ZONAL_VALUES``. Over the budget the call
 raises a ``ValidationError`` after the header reads and before any tile read.
 """
@@ -125,7 +125,7 @@ async def test_zonal_band_math_whole_scene_rejected_with_header_reads_only() -> 
 
 
 async def test_lab08_sized_union_is_under_the_default() -> None:
-    assert 1156 * 1000 <= DEFAULT_MAX_ZONAL_VALUES == 16_777_216
+    assert 1156 * 1000 <= DEFAULT_MAX_ZONAL_VALUES == 4_194_304
     data = _scene()
     tiles = await _tile_offsets(data)
     with pytest.raises(_ReachedTiles):
@@ -139,6 +139,30 @@ async def test_lab08_sized_union_is_under_the_default() -> None:
             zones=_LAB08,
             readers={"B08": _StopAtTiles(data, tiles), "B04": _StopAtTiles(data, tiles)},
         )
+
+
+#: Exactly the default budget: 2048 x 2048 pixels (a 20.48 km square).
+_AT_BUDGET = _box(500000.0, 4400000.0, 520480.0, 4420480.0)
+#: The Denver workshop AOI's size at 10 m: 4360 x 3330 pixels (43.6 x 33.3 km).
+_DENVER_AOI = _box(500000.0, 4400000.0, 543600.0, 4433300.0)
+
+
+async def test_default_budget_admits_2048_square_and_refuses_denver_aoi() -> None:
+    data = _scene()
+    tiles = await _tile_offsets(data)
+    with pytest.raises(_ReachedTiles):
+        await zonal_statistics(
+            raster_href="s3://demo/B04.tif",
+            zones=_AT_BUDGET,
+            reader=_StopAtTiles(data, tiles),
+        )
+    reader = RecordingByteRangeReader(data)
+    with pytest.raises(ValidationError) as exc:
+        await zonal_statistics(
+            raster_href="s3://demo/B04.tif", zones=_DENVER_AOI, reader=reader
+        )
+    _assert_budget_error(exc.value, values=14_518_800, limit=4_194_304)
+    assert not set(reader.fetched_offsets()) & set(tiles)
 
 
 async def test_explicit_max_values_rejects_20x20_for_both_tools() -> None:
@@ -176,8 +200,8 @@ async def test_invalid_max_values_argument(value) -> None:
 
 
 def test_zonal_value_budget_parsing() -> None:
-    assert zonal_value_budget({}) == 16_777_216
-    assert zonal_value_budget({MAX_ZONAL_VALUES_ENV: " "}) == 16_777_216
+    assert zonal_value_budget({}) == 4_194_304
+    assert zonal_value_budget({MAX_ZONAL_VALUES_ENV: " "}) == 4_194_304
     assert zonal_value_budget({MAX_ZONAL_VALUES_ENV: "4096"}) == 4096
 
 

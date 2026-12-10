@@ -71,7 +71,7 @@ async def zonal_statistics(
 
     ``max_values`` caps the union window of the zones (width x height pixels);
     ``None`` resolves ``GEO_RASTER_MAX_ZONAL_VALUES`` or the default of
-    16,777,216. A larger window is rejected after the header is read and
+    4,194,304. A larger window is rejected after the header is read and
     before any tile is fetched.
     """
     requested = _validate_stats(

@@ -273,7 +273,7 @@ async def zonal_band_math(
     max_values:
         Cap on the union window of the zones (width x height pixels) read from
         each asset. ``None`` resolves ``GEO_RASTER_MAX_ZONAL_VALUES`` or the
-        default of 16,777,216.
+        default of 4,194,304.
 
     Returns
     -------

@@ -219,7 +219,7 @@ class GeoRasterServer(BaseGeoServer):
         without ``crs``, each result carries a ``hint`` naming the raster's CRS
         and the fix.
 
-        The union window of the zones may hold at most 16,777,216 pixels by
+        The union window of the zones may hold at most 4,194,304 pixels by
         default, set by the ``GEO_RASTER_MAX_ZONAL_VALUES`` environment
         variable; a larger window is rejected before any pixel is read. Split
         far-apart zones into separate, spatially compact calls.
@@ -395,7 +395,7 @@ class GeoRasterServer(BaseGeoServer):
         high-vertex perimeter with ``geo-ops.simplify`` → ``convex_hull`` →
         bbox before calling so the payload stays small.
 
-        The union window of the zones may hold at most 16,777,216 pixels by
+        The union window of the zones may hold at most 4,194,304 pixels by
         default, set by the ``GEO_RASTER_MAX_ZONAL_VALUES`` environment
         variable; a larger window is rejected before any pixel is read. Hrefs
         whose host is or resolves to a loopback, link-local, private or
