@@ -6,16 +6,20 @@ the starting point for the capstone (Labs 13-15) and extend it with Kiro.
 
 ## Run it
 
-The workshop instance exposes port 8080. Serve this folder with any static
-server and open it in the instance browser:
+Serve the `09-capstone-app/` folder (the parent of this one) with any static
+server, so the page can reach the data in `../sample_data/`. For example, from
+the repository root:
 
-```powershell
-cd C:\geoai-workshop\exercises\09-capstone-app\app_template
-python -m http.server 8080
+```sh
+cd workshop/exercises/09-capstone-app
+python -m http.server --bind 127.0.0.1 8080
 ```
 
-Then browse to `http://localhost:8080`. The map centers on Denver and loads the
-two GeoJSON layers.
+`--bind 127.0.0.1` keeps the folder off the network: only this machine can
+reach the server.
+
+Then browse to `http://localhost:8080/app_template/`. The map centers on Denver
+and loads the two GeoJSON layers. Any free port works in place of 8080.
 
 ## Data
 

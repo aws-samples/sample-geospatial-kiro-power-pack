@@ -4,7 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Denver Vegetation Monitor — GeoAI Workshop</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
   <style>
     body { margin: 0; font-family: system-ui, sans-serif; }
     #map { height: 100vh; width: 100%; }
@@ -31,7 +32,8 @@
     <p id="status">Loading data&hellip;</p>
   </div>
 
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
   <script>
     // Denver Vegetation Monitor — capstone starter.
     // Reads the GeoJSON layers produced by the ETL lab (Lab 14). During the
@@ -64,6 +66,20 @@
       return { color: "#333", weight: 1, fillColor: ndviColor(p.mean_ndvi ?? 0), fillOpacity: 0.55 };
     }
 
+    // Builds popup content from text nodes so GeoJSON property values are
+    // never parsed as HTML. rows is a list of [label, value] pairs.
+    function popupContent(rows) {
+      const div = document.createElement("div");
+      rows.forEach(([label, value], i) => {
+        if (i > 0) div.appendChild(document.createElement("br"));
+        const b = document.createElement("b");
+        b.textContent = label + ": ";
+        div.appendChild(b);
+        div.appendChild(document.createTextNode(String(value ?? "n/a")));
+      });
+      return div;
+    }
+
     const status = document.getElementById("status");
 
     fetch(DATA.heatmap)
@@ -73,12 +89,12 @@
           style: styleHeatmap,
           onEachFeature: (f, layer) => {
             const p = f.properties || {};
-            layer.bindPopup(
-              `<b>H3:</b> ${p.h3_cell ?? "n/a"}<br>` +
-              `<b>Month:</b> ${p.month ?? "n/a"}<br>` +
-              `<b>Mean NDVI:</b> ${p.mean_ndvi ?? "n/a"}<br>` +
-              `<b>Alert:</b> ${p.alert_status ?? "none"}`
-            );
+            layer.bindPopup(popupContent([
+              ["H3", p.h3_cell],
+              ["Month", p.month],
+              ["Mean NDVI", p.mean_ndvi],
+              ["Alert", p.alert_status ?? "none"]
+            ]));
           }
         }).addTo(map);
         status.textContent = "NDVI heatmap loaded.";
@@ -92,12 +108,12 @@
           style: { color: "#7b3294", weight: 2, fillColor: "#7b3294", fillOpacity: 0.35, dashArray: "4" },
           onEachFeature: (f, layer) => {
             const p = f.properties || {};
-            layer.bindPopup(
-              `<b>ALERT:</b> ${p.alert_type ?? "n/a"}<br>` +
-              `<b>H3:</b> ${p.h3_cell ?? "n/a"}<br>` +
-              `<b>Month:</b> ${p.month ?? "n/a"}<br>` +
-              `<b>Magnitude:</b> ${p.magnitude ?? "n/a"}`
-            );
+            layer.bindPopup(popupContent([
+              ["ALERT", p.alert_type],
+              ["H3", p.h3_cell],
+              ["Month", p.month],
+              ["Magnitude", p.magnitude]
+            ]));
           }
         }).addTo(map);
       })

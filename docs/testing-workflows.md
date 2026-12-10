@@ -154,8 +154,8 @@ The four MVP servers (`geo-ops`, `geo-stac`, `geo-vector`,
 > stub; the separate `lookup_embeddings` tool retrieves *real* Clay v1.5 (1024-d)
 > from the open LGND/Source Cooperative dataset (different vector space, not
 > comparable). `lookup_embeddings` reads large cloud GeoParquet (best in-region,
-> can take minutes), needs the `[clay-lookup]` extra, and is not a quick-
-> acceptance prompt.
+> can take minutes and about 500 MiB of memory) and is not a quick-acceptance
+> prompt. Its reader, pyarrow, is installed by default; no extra is needed.
 
 ### Phase 2 — pure-compute expansion (local, no credentials)
 
@@ -250,12 +250,23 @@ pip install -e ./packages/geo-formats \
 | P34c | "Run that same `change_map` but with `require_real_backend` true." | A **validation error**: `change_map` needs a real-weight backend (set `GEO_FM_EMBED_ENDPOINT_URL`/`GEO_FM_SAGEMAKER_ENDPOINT`); the stand-in grid is ~0.5 noise — refused before any read |
 
 > **Notes.** `band_math` references bands as `B<n>` (capital B, 1-based), and
-> zero-padded tokens work (`B08`/`B04` as Sentinel-2 uses them). `zonal_band_math`
+> zero-padded tokens work (`B08`/`B04` as Sentinel-2 uses them). With
+> `asset_href`, `B<n>` is band n of that one file; for bands in separate
+> single-band COGs, `band_math(assets={"B08": ..., "B04": ...})` binds each
+> token to its own file (tokens may carry a letter, e.g. `B8A`). `zonal_band_math`
 > (P31b) computes a **true per-pixel** index (NDVI/NDWI/SAVI/EVI/… — any band-math
 > expression) across bands that live in **separate single-band COGs** and reduces
-> it to per-zone stats in one call; its zone polygons must be in the raster's own
-> CRS (EPSG:32611 for this tile), which is why P31b supplies a UTM polygon. Plain
-> `zonal_statistics` is omitted from the quick table for the same CRS reason.
+> it to per-zone stats in one call. Its zone polygons are in the raster's own CRS
+> (EPSG:32611 for this tile) unless `crs` names theirs (e.g. `crs="EPSG:4326"`
+> for lon/lat zones); P31b supplies a UTM polygon, which stays valid. The same
+> applies to `zonal_statistics`, and to a `read_window`/`band_math` geo window,
+> which takes `{"bbox": [...], "crs": "EPSG:4326"}`; without `crs`, a lon/lat
+> window on a projected file is a validation error. `read_window` and
+> `band_math` return at most 262,144 values per call by default
+> (`GEO_RASTER_MAX_WINDOW_VALUES`); P30 and P31 are far below that.
+> `zonal_statistics` and `zonal_band_math` have their own budget: each asset's
+> union window over all zones in a call holds at most 4,194,304 values by
+> default (`GEO_RASTER_MAX_ZONAL_VALUES`, about 20 x 20 km at 10 m).
 > `read_window`/`band_math`/`zonal_band_math` issue real HTTP range requests — a
 > transient blip is an availability error.
 

@@ -2,7 +2,7 @@
 
 Servers: `geo-stac`, `geo-vector`, `geo-raster`, `geo-index`, `geo-foundation-models`, `geo-embedding-search`, `geo-query` · Starter data: `exercises/09-capstone-app/`
 
-The capstone spans three labs: design the app with Kiro specs (13), build the ETL pipeline (14), then run and extend it (15). Foundation-model outputs are deterministic stand-ins; scene counts and NDVI values vary with live data.
+The capstone spans three labs: design the app with Kiro specs (13), build the ETL pipeline (14), then run and extend it (15). Scene counts and NDVI values vary with live data. Foundation-model tools default to the `deterministic-local` stand-in, whose embeddings and change values carry **no landscape meaning** (any two different tiles score a similarity of about 0 and a change of about 0.5), so the vegetation-loss alerts here come from NDVI differences, and embedding similarities mean something only with real vectors (`lookup_embeddings`, June 2024 and June 2025).
 
 ---
 
@@ -26,7 +26,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"Review the design. Does the data flow make sense? Are the right MCP tools mapped to each step?"*
 
-**Expected output:** a `design.md` mapping steps to Power Pack tools — `geo-stac` stac_search → `geo-raster` band_math → `geo-index` index_cell → `geo-raster` zonal_stats → `geo-foundation-models` change_detect → `geo-embedding-search` store_embedding. The design is the implementation backend.
+**Expected output:** a `design.md` mapping steps to Power Pack tools — `geo-stac` `stac_search` → `geo-raster` `band_math(assets=…)` / `zonal_band_math` → `geo-index` `index_cell` → `geo-raster` `zonal_band_math` → `geo-foundation-models` `detect_change_from_assets` / `change_map` → `geo-embedding-search` `store_embedding`. The NDVI-drop alert is a cut the app applies to the monthly means (no tool takes a threshold). The design is the implementation backend.
 
 ## Exercise 4 — Review the task plan
 
@@ -46,15 +46,15 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"For the vegetation monitoring app, search for all available Sentinel-2 scenes over Denver from January 2024 to present with less than 30% cloud cover. List the scenes by month."*
 
-**Tools:** `geo-stac` → `stac_search`; then `geo-vector` for building footprints and park boundaries.
+**Tools:** `geo-stac` → `stac_search(bbox=[-105.1, 39.6, -104.8, 39.9], datetime_range=[<month start>, <month end>], collections=["sentinel-2-l2a"], max_cloud_coverage=30, summary=true, assets=["red", "nir", "scl"])`, one call per month; then `geo-vector` for building footprints and park boundaries. Search month by month: from January 2024 to the present this AOI matches about 1,180 items with ≤ 30% cloud (1,182 on Earth Search, measured 2026-12-09), and one `stac_search` call returns at most 1,000 (default `limit` 100; the tool pages for you). `summary=true` with three assets keeps about 50 items under 30,000 characters.
 
-**Expected output:** a per-month scene inventory (a handful of scenes per month after cloud filtering) plus the vector "zones" (buildings, parks) that later steps summarize over.
+**Expected output:** a per-month scene inventory (a few dozen items per month after cloud filtering, across the four MGRS tiles the AOI touches; each has `id`, `datetime`, `cloud_cover`, `mgrs_tile` and the `red`/`nir`/`scl` hrefs) plus the vector "zones" (buildings, parks) that later steps summarize over.
 
 ## Exercise 2 — Transform: process the data
 
 **Prompt:** *"For each monthly Sentinel-2 scene: 1) Calculate NDVI, 2) Aggregate to H3 resolution 9, 3) Calculate mean NDVI per H3 cell. Store the results as a time series."*
 
-**Tools:** `geo-raster` (NDVI) → `geo-index` (H3 res 9) → `geo-raster` (`zonal_stats`).
+**Tools:** `geo-index` `index_cell` (H3 res 9 ids) and code that builds each cell's hexagon polygon (`h3.cell_to_boundary`; `geo-index` has no cell-to-polygon tool) → `geo-raster` `zonal_band_math(assets={"B08": <nir href>, "B04": <red href>}, expression="(B08 - B04) / (B08 + B04)", zones=<hexagons>, crs="EPSG:4326", stats=["mean"])` per scene. The zonal tools compute NDVI and the per-cell mean in one call and have their own value budget: each asset's union window (the box around all zones in a call) may hold at most 4,194,304 values, about 20 x 20 km at 10 m, set by `GEO_RASTER_MAX_ZONAL_VALUES`. The 262,144-value budget (`GEO_RASTER_MAX_WINDOW_VALUES`) applies to `band_math` and `read_window`. Thousands of hexagons make a large inline payload, so send them in spatially compact batches (neighboring hexagons together), which also keeps each union window inside the zonal budget. The workshop AOI is about 44 x 33 km, so it takes at least four batches (for example, one per quadrant). Hexagons outside a scene come back `no_data`.
 
 **Expected output:** a `(h3_cell_id, month, mean_ndvi)` time-series table — the app's core dataset.
 
@@ -62,7 +62,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"Compare consecutive months and flag any H3 cell where NDVI dropped more than 0.2. Tag these as 'vegetation_loss_alert'. Include the change magnitude and month."*
 
-**Tools:** `geo-foundation-models` → `change_detect` (or NDVI differencing).
+**Tools:** NDVI differencing in code over the Exercise 2 time series (no extra tool call). `detect_change_from_assets` and `change_map` measure embedding change, which under the stand-in is about 0.5 everywhere; no tool takes a threshold.
 
 **Expected output:** alert rows where the month-over-month NDVI drop exceeds 0.2 (e.g. 0.65 → 0.40 = 0.25 drop → alert; 0.65 → 0.60 = normal), each with magnitude and month.
 
@@ -70,9 +70,9 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"Load the processed data into DuckDB using geo-query. Create tables for: 1) ndvi_monthly (h3_cell, month, mean_ndvi), 2) change_alerts (h3_cell, month, magnitude, alert_type), 3) zone_summary (zone_name, avg_ndvi, trend_direction)"*
 
-**Tool:** `geo-query` → DuckDB spatial SQL.
+**Tool:** `geo-query` → `spatial_sql(query, engine="duckdb", sources=...)`. DuckDB is geo-query's optional `duckdb` extra: from the repository root, `uv pip install -e "./packages/geo-query[duckdb]"`. Each call opens a fresh in-memory DuckDB and closes it, so tables created in one call are gone in the next. Either create and query the tables in the same call, or have the generated app write its own store (a DuckDB database file, or GeoParquet files via `geo-formats` `to_geoparquet`) and query those files with `spatial_sql(..., sources={"ndvi_monthly": "<path>.parquet"})`.
 
-**Expected output:** three populated tables (`ndvi_monthly`, `change_alerts`, `zone_summary`) queryable with SQL.
+**Expected output:** the three datasets (`ndvi_monthly`, `change_alerts`, `zone_summary`) in the app's own DuckDB file or GeoParquet files, queryable with SQL.
 
 ## Exercise 5 — Export for dashboard
 
@@ -98,7 +98,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Tool:** run the generated app (e.g. `python app.py --port 8080`) from `exercises/09-capstone-app/`.
 
-**Expected output:** the dashboard serves on `http://<ec2-public-ip>:8080` with an interactive Denver map, H3 cells colored by NDVI (green healthy → brown sparse), a monthly time slider, and alert markers on loss cells.
+**Expected output:** the dashboard serves on `http://localhost:8080` with an interactive Denver map, H3 cells colored by NDVI (green healthy → brown sparse), a monthly time slider, and alert markers on loss cells.
 
 ## Exercise 2 — Explore the map
 
@@ -114,9 +114,9 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Prompt:** *"The alerts are concentrated in the western suburbs. Use the Power Pack to investigate: search for recent satellite imagery over that specific area and generate an embedding. Search for similar areas globally — is this a widespread pattern or localized?"*
 
-**Tools:** `geo-stac` (imagery) → `geo-foundation-models` `embed_tile` → `geo-embedding-search` `search_similar`.
+**Tools:** `geo-stac` (imagery) → `geo-foundation-models` `embed_assets` (or `lookup_embeddings` for real vectors) → `geo-embedding-search` `search_embeddings`. `embed_assets` has no `crs` parameter, so convert the area's lon/lat box to the scene's UTM CRS (EPSG:32613 for Denver) with `geo-ops` `transform_crs` and pass that as `window_bbox`; `lookup_embeddings` takes the lon/lat box.
 
-**Expected output:** the app reveals a pattern, the Power Pack investigates it, and similarity search shows whether the western-suburb signal is widespread or localized — the analysis → investigation → insight feedback loop.
+**Expected output:** the app reveals a pattern, the Power Pack investigates it, and, with real vectors, similarity search shows whether the western-suburb signal is widespread or localized among the stored embeddings — the analysis → investigation → insight feedback loop. Under the stand-in the similarities are about 0 and answer nothing.
 
 ## Exercise 5 — ETL update: add new data
 
@@ -124,7 +124,7 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 
 **Tools:** `geo-stac` (new month) → `geo-raster`/`geo-index` → `geo-query` (append + re-export).
 
-**Expected output:** an incremental run that appends the new month to the DuckDB tables and re-exports GeoJSON; the slider gains the new month with no full reprocessing.
+**Expected output:** an incremental run that appends the new month to the app's DuckDB file or GeoParquet files and re-exports GeoJSON; the slider gains the new month with no full reprocessing.
 
 ## Exercise 6 — Bonus: add steering rules
 
@@ -145,11 +145,11 @@ The capstone spans three labs: design the app with Kiro specs (13), build the ET
 **Lab 14**
 - Extracted source data (STAC + vector) ✅
 - Transformed it (NDVI → H3 → time series) ✅
-- Loaded into DuckDB and exported GeoJSON ✅
+- Loaded into the app's DuckDB or GeoParquet store and exported GeoJSON ✅
 - Verified the pipeline end-to-end ✅
 
 **Lab 15**
-- Dashboard running and accessible on port 8080 ✅
+- Dashboard running locally on port 8080 ✅
 - Interacted with the map (cells, time slider) ✅
 - Extended the app with a new feature ✅
 - Ran an incremental ETL update ✅

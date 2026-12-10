@@ -29,8 +29,10 @@ conversion is loss-free, and promote the result to a cloud-optimized location.
   `uvx --from ./packages/geo-formats geo-formats`, or `uv pip install -e ./packages/geo-formats`), which
   provides `to_cog` and `validate_format`.
 - Familiarity with raster data formats (GeoTIFF/COG) and nodata handling.
-- Optional: AWS credentials in `mcp.json` only if reading from or writing the
-  output to Amazon S3; local file paths work without them.
+- Amazon S3: `to_cog` reads an `s3://` source anonymously, which works for
+  public buckets; a private bucket needs the operator to set
+  `GEO_FORMATS_USE_AWS_CREDENTIALS=true`. Writing an `s3://` output uses the
+  AWS credentials in `mcp.json`. Local file paths need neither.
 
 ## Activation
 
@@ -44,10 +46,30 @@ when the triggering file no longer matches.
 1. **Identify source and destination.** Resolve the source raster href and the
    destination href. Prefer reading metadata only (band count, dtype, CRS,
    nodata, block layout) from S3 byte ranges — do not copy the full asset to
-   local storage for inspection (Requirement 12.1).
-2. **Validate the source raster.** Call `geo-formats.validate_format(href=src,
-   fmt="geotiff")`. If the source is malformed or unreadable, stop and surface
-   the `Error_Taxonomy` validation/upstream error — do not attempt conversion.
+   local storage for inspection (Requirement 12.1). `to_cog` itself copies an
+   `s3://` or `http(s)://` source to a temporary file (at most
+   `GEO_FORMATS_MAX_DOWNLOAD_BYTES`, default 512 MiB) and deletes it
+   afterwards. It refuses loopback, link-local and private hosts unless the
+   operator lists them in `GEO_ALLOW_PRIVATE_HOSTS`.
+2. **Check the source is convertible.** `validate_format` accepts only `COG`
+   and `GeoParquet`, so there is no separate check for a plain GeoTIFF. If the
+   source may already be a COG, `geo-formats.validate_format(href=src,
+   fmt="COG")` tells you whether conversion is needed. Otherwise `to_cog`
+   checks the source itself before it reads any pixel, and returns a
+   `VALIDATION` error that names the problem. It refuses:
+   - formats other than GeoTIFF, PNG, JPEG, Erdas Imagine (HFA), Arc/Info
+     ASCII grid, BMP and GIF (for example JPEG 2000, netCDF and VRT);
+   - a source whose header declares more than `GEO_FORMATS_MAX_COG_VALUES`
+     values (width × height × bands; default 1,073,741,824, a 32768 × 32768
+     raster);
+   - a remote source larger than the download cap;
+   - a local path that is not a regular file, and schemes other than local
+     paths, `file://`, `s3://` and `http(s)://`.
+
+   On such an error, stop and report it to the user, including any setting it
+   names. Do not convert the file with your own GDAL or rasterio code instead;
+   the user or operator decides whether to convert it another way or to raise
+   the limit.
 3. **Convert to COG with overviews.** Call
    `geo-formats.to_cog(src_href=src, dst_href=tmp_or_dst, overviews=True)`.
    Use internal tiling, compression, and overview pyramids appropriate to the
@@ -73,3 +95,5 @@ when the triggering file no longer matches.
   non-tiled GeoTIFF from this workflow.
 - Keep the nodata value explicit through every step so masked pixels round-trip
   exactly.
+- `to_cog` streams the conversion block by block, so its memory stays within
+  GDAL's block cache (`GDAL_CACHEMAX`) whatever the raster size.

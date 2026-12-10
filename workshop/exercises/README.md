@@ -1,6 +1,7 @@
 # Workshop Exercises
 
-These directories contain starter files for each lab exercise. They are pre-downloaded to the EC2 instance at `C:\geoai-workshop\exercises\`.
+These directories contain starter files for each lab exercise. They ship in this
+repository under `workshop/exercises/`.
 
 ## Structure
 
@@ -19,10 +20,9 @@ exercises/
 ├── 06-h3-indexing/          # Lab 09: H3 hexagonal indexing exercises
 │   └── sample_points.csv    # 10,000 sample GPS points
 ├── 07-embeddings/           # Lab 10: Embedding generation exercises
+│   └── tile_locations.json  # Landscape tile bboxes for embedding comparison
 ├── 08-change-detection/     # Lab 11: Change detection exercises
 │   └── baseline_tiles.json  # Pre-selected tile locations
-├── 07-embeddings/           # Lab 10: Embedding generation exercises
-│   └── tile_locations.json  # Landscape tile bboxes for embedding comparison
 └── 09-capstone-app/         # Labs 13-15: Capstone application
     ├── app_template/        # Starter Leaflet dashboard (index.html + README)
     └── sample_data/         # Small sample dataset (ndvi_heatmap, alerts, time_series)
@@ -30,25 +30,21 @@ exercises/
 
 ## Solutions
 
-Reference walkthroughs for every lab live in the sibling `source/solutions/`
-directory (one markdown per lab, plus a README index). They show the prompt,
-the Power Pack tool(s) Kiro invokes, and a representative expected output. On the
-instance they are synced to `C:\geoai-workshop\solutions\`.
+Reference walkthroughs for every lab live in `../solutions/` (`workshop/solutions/`
+in this repository): one markdown per lab, plus a README index. They show the
+prompt, the Power Pack tool(s) Kiro invokes, and a representative expected
+output.
 
-## Deploying exercises and solutions to the instance
+## Deploying exercises and solutions for an event
 
-The CloudFormation bootstrap syncs both trees from the workshop S3 bucket:
-
-```
-s3://<WorkshopDataBucket>/exercises/  -> C:\geoai-workshop\exercises\
-s3://<WorkshopDataBucket>/solutions/  -> C:\geoai-workshop\solutions\
-```
-
-Before an event, upload these repo folders to that bucket:
+Participants can work from a clone of this repository. If your event image
+expects the files somewhere else, copy `workshop/exercises/` and
+`workshop/solutions/` to wherever it reads them from. For example, to stage
+them in an S3 bucket that the event bootstrap syncs from:
 
 ```bash
-aws s3 sync source/exercises/  s3://<WorkshopDataBucket>/exercises/
-aws s3 sync source/solutions/  s3://<WorkshopDataBucket>/solutions/
+aws s3 sync workshop/exercises/  s3://<WorkshopDataBucket>/exercises/
+aws s3 sync workshop/solutions/  s3://<WorkshopDataBucket>/solutions/
 ```
 
 ## Data Sources

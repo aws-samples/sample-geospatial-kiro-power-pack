@@ -12,11 +12,11 @@ Server: `geo-ops` · Starter data: `exercises/03-crs-transform/sample_points.geo
 
 ## Exercise 2 — Validate geometry
 
-**Prompt:** *"Create a self-intersecting polygon (a bowtie shape) and validate it. Then fix it using validate_geometry."*
+**Prompt:** *"Create a self-intersecting polygon (a bowtie shape) and validate it. Then fix it."*
 
-**Tool:** `geo-ops` → `validate_geometry`. (The starter file includes an intentional bowtie polygon, feature id 5.)
+**Tool:** `geo-ops` → `validate_geometry`. (The starter file includes an intentional bowtie polygon, feature id 5.) `validate_geometry` reports validity only; no geo-ops tool repairs a geometry.
 
-**Expected output:** validation reports the geometry as invalid (self-intersection); `make_valid` returns a corrected geometry (typically a MultiPolygon of the two triangles). Point: invalid geometries silently corrupt area and join results.
+**Expected output:** `{"valid": false, "reason": "Self-intersection[-104.98 39.75]"}`. To fix it, rebuild the shape as a MultiPolygon of the two triangles that meet at the crossing point (-104.98, 39.75), then run `validate_geometry` again: `{"valid": true, "reason": null}`. Don't use `buffer(distance=0)` as a repair: on this bowtie it returned only the lower triangle and silently dropped half the area. Point: invalid geometries silently corrupt area and join results.
 
 ## Exercise 3 — Choose the right CRS
 
@@ -39,6 +39,6 @@ Server: `geo-ops` · Starter data: `exercises/03-crs-transform/sample_points.geo
 ## Checkpoint answers
 
 - Transformed coordinates and understood the output ✅
-- Validated + fixed an invalid geometry ✅
+- Validated an invalid geometry and rebuilt it as a valid one ✅
 - Knew which CRS to use for area ✅
 - Verified a round-trip transform ✅

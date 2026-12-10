@@ -24,7 +24,7 @@ Catalog contents change daily; the shapes and tradeoffs below are what a correct
 
 **Prompt:** *"What data collections are available in the Element84 Earth Search catalog? List them with their temporal and spatial coverage."*
 
-**Tool:** `geo-stac` → collections listing.
+**Tool:** `geo-stac` → `list_collections`.
 
 **Expected output:** collection IDs such as `sentinel-2-l2a`, `sentinel-2-l1c`, `sentinel-1-grd`, `landsat-c2-l2`, plus each collection's temporal extent (e.g. 2015→present for Sentinel-2) and global/near-global spatial extent.
 

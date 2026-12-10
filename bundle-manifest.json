@@ -212,7 +212,7 @@
       "firstExpansion": false,
       "tier": "Open",
       "uvx": "uvx --from ./packages/geo-formats geo-formats",
-      "role": "COG / GeoParquet / Zarr / COPC conversion and validation via GDAL, rio-cogeo.",
+      "role": "COG and GeoParquet conversion (to_cog, to_geoparquet) and validation (validate_format) via GDAL/rasterio, GeoPandas and pyarrow.",
       "credentials": [
         {
           "key": "AWS_ACCESS_KEY_ID",

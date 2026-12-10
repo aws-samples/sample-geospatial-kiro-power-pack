@@ -125,7 +125,7 @@ band order — instead of pre-stacking. Optional `latlon`/`acquired` on
     reads e.g. `local:my_module.embed`.
   - **Remote endpoint (offload / scale).** Set `GEO_FM_EMBED_ENDPOINT_URL` (a
     generic HTTPS inference endpoint) or `GEO_FM_SAGEMAKER_ENDPOINT` (an AWS
-    SageMaker endpoint name; needs the `geo-foundation-models[remote]` extra) so
+    SageMaker endpoint name; needs the `remote` extra (`./packages/geo-foundation-models[remote]`)) so
     embedding is offloaded to that endpoint — matching the pack's "bring compute
     to the data" posture. The optional `GEO_FM_EMBED_API_KEY` is sent as a
     bearer header to the HTTPS endpoint. `backend` reads e.g. `sagemaker:<name>`.

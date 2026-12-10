@@ -29,8 +29,8 @@ code that **reads, transforms, or writes** geospatial data assets.
 |---|---|---|---|
 | 2D raster / imagery (single or multi-band) | **COG** (Cloud-Optimized GeoTIFF) | `geo-formats`, `geo-raster` | Internal tiling + overviews; HTTP range reads. |
 | Tabular vector (points/lines/polygons + attributes) | **GeoParquet** | `geo-formats`, `geo-query` | Columnar, predicate/column pushdown, bbox covering metadata. |
-| N-dimensional / time-series / multivariate arrays | **Zarr** | `geo-formats` | Chunked, parallel, good for data cubes and climate stacks. |
-| LiDAR / 3D point clouds | **COPC** (Cloud-Optimized Point Cloud) | `geo-formats`, `geo-pointcloud` | LAZ with a clustered octree for spatial-range streaming. |
+| N-dimensional / time-series / multivariate arrays | **Zarr** | none in this pack yet (write it with xarray/zarr) | Chunked, parallel, good for data cubes and climate stacks. |
+| LiDAR / 3D point clouds | **COPC** (Cloud-Optimized Point Cloud) | `geo-pointcloud` | LAZ with a clustered octree for spatial-range streaming. |
 
 Default decision: **raster → COG, vector → GeoParquet, cube → Zarr, points →
 COPC.** Only deviate when a downstream consumer requires another format, and

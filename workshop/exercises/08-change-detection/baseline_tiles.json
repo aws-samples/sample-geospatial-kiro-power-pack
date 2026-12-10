@@ -1,56 +1,72 @@
 {
-  "description": "Pre-selected tile bounding boxes and time periods for Lab 11 (change detection). Each entry is a small AOI over the Denver area with an expected change character, so exercises produce interpretable results. Feed these bboxes and dates to geo-foundation-models change_detect (or embed_tile + difference).",
+  "description": "Pre-selected tile bounding boxes and time periods for Lab 11 (change detection). Each entry is a small AOI over the Denver area with an expected change character. Feed them to geo-foundation-models detect_change_from_assets (assets_a/assets_b: the per-band hrefs of one scene per date, plus window_bbox) or change_map (raster_href_a/raster_href_b: one file per date, plus aoi_bbox). Both dates must be scenes of the same MGRS tile, so their files share one pixel grid. Windows are in the file's CRS and these tools have no crs parameter, so pass bbox_utm (or convert bbox with geo-ops transform_crs).",
   "crs": "EPSG:4326",
-  "default_threshold": 0.3,
+  "crs_note": "crs applies to each tile's bbox (lon/lat). bbox_utm is the same box in UTM zone 13N (EPSG:32613, computed with pyproj).",
+  "window_size_note": "detect_change_from_assets reads the whole window into one tile of at most 1024 x 1024 pixels (about 10 x 10 km at 10 m). For larger boxes use change_map, which splits the box into tile_size-pixel cells (default 256, at most max_tiles=256 cells).",
+  "client_side_change_cut": 0.3,
+  "client_side_change_cut_note": "No change tool takes a threshold. Apply the cut yourself to the returned change values (detect_change_from_assets change, or each change_map cell's change). Under the default deterministic-local backend every differing tile scores about 0.5, so a cut separates nothing until a real-weight backend is configured.",
   "tiles": [
     {
       "label": "denver_metro_seasonal",
       "bbox": [-105.1, 39.6, -104.8, 39.9],
-      "baseline_datetime": "2024-01-20",
-      "compare_datetime": "2024-06-15",
+      "epsg": 32613,
+      "bbox_utm": [491414, 4383363, 517171, 4416677],
+      "baseline_datetime": "2024-01-23",
+      "compare_datetime": "2024-06-16",
       "expected_change": "vegetation green-up (deciduous leaf-out, agriculture, snow melt)",
-      "note": "Exercise 1 — seasonal change with threshold 0.3."
+      "note": "Exercise 1: seasonal change; flag change_map cells whose change is above 0.3. The dates match the 13TDE scenes in exercises/04-band-math/scene_urls.json. The box spans four MGRS tiles and change_map clips it to the asset, so one 13TDE pair covers the part west of -104.88 and north of about 39.66."
     },
     {
       "label": "den_airport_development",
       "bbox": [-104.72, 39.83, -104.62, 39.90],
+      "epsg": 32613,
+      "bbox_utm": [523936, 4408927, 532517, 4416727],
       "baseline_datetime": "2023-06-15",
       "compare_datetime": "2024-06-15",
       "expected_change": "urban development / new construction near DEN",
-      "note": "Exercise 2 — set threshold 0.4 to catch structural change only."
+      "note": "Exercise 2: keep only results with change above 0.4 to catch structural change. Use the nearest clear scene to each date (tile 13TEE)."
     },
     {
       "label": "downtown_stable",
       "bbox": [-105.005, 39.740, -104.985, 39.758],
+      "epsg": 32613,
+      "bbox_utm": [499572, 4398900, 501285, 4400898],
       "baseline_datetime": "2023-06-15",
       "compare_datetime": "2024-06-15",
       "expected_change": "minimal (stable built environment)",
-      "note": "Exercise 3 control area — expect lowest change."
+      "note": "Exercise 3 control area: expect the lowest change with real vectors."
     },
     {
       "label": "eastern_suburbs_growth",
       "bbox": [-104.80, 39.60, -104.70, 39.70],
+      "epsg": 32613,
+      "bbox_utm": [517146, 4383382, 525757, 4394504],
       "baseline_datetime": "2023-06-15",
       "compare_datetime": "2024-06-15",
       "expected_change": "active suburban development",
-      "note": "Exercise 3 — expect highest change of the three areas."
+      "note": "Exercise 3: expect the highest change of the three areas with real vectors. The box is about 1,112 pixels tall at 10 m, so use change_map."
     },
     {
       "label": "mountain_foothills",
       "bbox": [-105.30, 39.60, -105.20, 39.70],
+      "epsg": 32613,
+      "bbox_utm": [474243, 4383382, 482854, 4394504],
       "baseline_datetime": "2023-06-15",
       "compare_datetime": "2024-06-15",
       "expected_change": "moderate (seasonal vegetation)",
-      "note": "Exercise 3 — natural area, moderate change."
+      "note": "Exercise 3: natural area, moderate change with real vectors. The box is about 1,112 pixels tall at 10 m, so use change_map."
     },
     {
       "label": "forest_west_baseline",
       "bbox": [-105.40, 39.65, -105.32, 39.72],
+      "epsg": 32613,
+      "bbox_utm": [465682, 4388961, 472574, 4396757],
       "baseline_datetime": "2024-06-15",
       "compare_datetime": "2024-09-15",
       "monitoring_similarity_alert_below": 0.85,
+      "monitoring_note": "The 0.85 alert is meaningful only with real vectors (lookup_embeddings, June 2024 against June 2025; the same cell a year apart scored 0.976-0.996). Under deterministic-local, the cosine similarity of any two different tiles is about 0, so the alert always fires.",
       "expected_change": "deforestation early-warning pattern",
-      "note": "Exercise 5 — baseline + monitor; flag if similarity drops below 0.85."
+      "note": "Exercise 5: baseline + monitor; flag if the cosine similarity drops below 0.85."
     }
   ]
 }

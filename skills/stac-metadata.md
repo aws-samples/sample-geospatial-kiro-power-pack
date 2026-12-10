@@ -48,9 +48,23 @@ and one or more **Assets**. An **Asset** is a pointer (href) to actual data
 
 - Constrain by **`collections`, `bbox`/`intersects`, and `datetime`** to keep
   result sets small and relevant.
-- Use the **`query`/CQL2 filter** for property predicates (cloud cover,
-  platform, EPSG) instead of fetching everything and filtering client-side.
-- Page through results; don't assume the first page is complete.
+- Filter and order in the catalog instead of fetching everything and
+  filtering client-side: `stac_search`'s **`max_cloud_coverage`** (0-100,
+  inclusive; sent as the STAC Query extension `eo:cloud_cover lte`) and
+  **`sortby`** (for example `"eo:cloud_cover"` for least cloudy first, or
+  `"-datetime"` for newest first). geo-stac doesn't offer CQL2 filters, and
+  Earth Search silently ignores them. Other property predicates (platform,
+  EPSG) are filtered on the returned items.
+- `stac_search` pages through the catalog for you, up to `limit` (default 100,
+  at most 1,000). A full Earth Search item is about 21 KB, so for large result
+  sets pass **`summary=true`** with **`assets=[...]`** (for example
+  `["red", "nir"]`) to get compact items with only the hrefs you need.
+  Paging follows `next` links only on the catalog's own scheme, host and
+  port; a cross-host `next` link is an error that names both hosts. A catalog
+  that keeps returning `next` links past `limit` also stops with an error.
+- A catalog rejection (HTTP 4xx, for example a timestamp without a time zone)
+  is an error, not an empty result; fix the request rather than treating it as
+  "no data".
 - The Power Pack searches across **Earth Search (Element84), MS Planetary
   Computer, NASA CMR-STAC, Copernicus Data Space, USGS** — treat per-source
   failures as graceful degradation (`partial=True` with provenance), not a hard
