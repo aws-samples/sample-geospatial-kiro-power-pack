@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "geo-formats"
 version = "0.3.0"
-description = "Pillar B (expansion) MCP server: conversion and validation for COG, GeoParquet, Zarr, and COPC."
+description = "Pillar B (expansion) MCP server: conversion to and validation of Cloud-Optimized GeoTIFF and GeoParquet."
 requires-python = ">=3.10"
 license = "MIT-0"
 authors = [{ name = "Geospatial Power Pack Contributors" }]
