@@ -34,6 +34,7 @@ from geo_foundation_models.clay_embeddings import (
     CLAY_V15_DIMENSION,
     CLAY_V15_MODEL_NAME,
     available_periods,
+    geohash_l2_partitions,
     lookup_embeddings,
 )
 from geo_foundation_models.models import (
@@ -90,6 +91,7 @@ __all__ = [
     # Open Clay v1.5 embedding lookup (LGND / Source Cooperative)
     "lookup_embeddings",
     "available_periods",
+    "geohash_l2_partitions",
     "CLAY_V15_DIMENSION",
     "CLAY_V15_MODEL_NAME",
     # Server
