@@ -120,11 +120,16 @@ DEFAULT_STAC_API_URL: str = "https://earth-search.aws.element84.com/v1"
 #: * ``cmr-stac`` targets the searchable **LPCLOUD** provider sub-catalog (HLS,
 #:   MODIS, …); the CMR-STAC *root* (``/stac``) is a catalog-of-catalogs and is
 #:   not itself searchable, so it is not used here.
-#: * ``copernicus`` is the Copernicus Data Space STAC, which serves **CLMS land-
-#:   monitoring + Copernicus Contributing Missions** products (burned area,
-#:   FAPAR/LAI, land cover, …), **not** raw Sentinel scenes (use Earth Search /
-#:   Planetary Computer for Sentinel-2); it also requires a ``collections``
-#:   filter.
+#: * ``copernicus`` is the Copernicus Data Space STAC API at
+#:   ``stac.dataspace.copernicus.eu/v1``. It serves Sentinel missions
+#:   (``sentinel-2-l2a``, ``sentinel-1-grd``, …) as well as CLMS land-monitoring
+#:   and Contributing Missions products (burned area, FAPAR/LAI, land cover, …);
+#:   pass a ``collections`` filter. Its item ids and asset keys differ from
+#:   Earth Search's (``S2B_MSIL2A_…``, ``B04_10m``). The older
+#:   ``catalogue.dataspace.copernicus.eu/stac`` root lists the same 443
+#:   collections but returns next links on ``stac.dataspace.copernicus.eu``,
+#:   which the same-origin paging rule refuses, so the API host is used
+#:   directly (checked live 2026-12-09).
 #:
 #: Collection ids differ per catalog, so one ``collections=[...]`` in the
 #: federated search only matches the catalogs that use those ids (e.g. Earth
@@ -134,7 +139,7 @@ KNOWN_STAC_ENDPOINTS: Dict[str, str] = {
     "earth-search": "https://earth-search.aws.element84.com/v1",
     "planetary-computer": "https://planetarycomputer.microsoft.com/api/stac/v1",
     "cmr-stac": "https://cmr.earthdata.nasa.gov/stac/LPCLOUD",
-    "copernicus": "https://catalogue.dataspace.copernicus.eu/stac",
+    "copernicus": "https://stac.dataspace.copernicus.eu/v1",
     "usgs": "https://landsatlook.usgs.gov/stac-server",
 }
 

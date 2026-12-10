@@ -11,8 +11,8 @@ Findings baked into the cases (verified against the live APIs):
 * Earth Search and USGS answer a bbox/datetime query with no collections filter.
 * Planetary Computer and CMR-STAC (NASA LPCLOUD) return nothing without a
   ``collections`` filter, so one is supplied.
-* Copernicus Data Space serves CLMS land-monitoring products (not raw
-  Sentinel), so a global-daily CLMS collection over a wide bbox is used.
+* Copernicus Data Space needs a ``collections`` filter; a global-daily CLMS
+  collection over a wide bbox is used, and Sentinel-2 L2A for paging.
 """
 
 from __future__ import annotations
@@ -95,3 +95,21 @@ async def test_federated_search_spans_multiple_catalogs() -> None:
         f"{[(s.name, s.count) for s in result.sources]}"
     )
     assert result.items
+
+
+async def test_copernicus_pages_on_its_own_host() -> None:
+    """Copernicus multi-page searches succeed: its next links stay on the API host.
+
+    ``catalogue.dataspace.copernicus.eu/stac`` returned next links on
+    ``stac.dataspace.copernicus.eu``, which the same-origin rule refuses; the
+    configured API host pages on itself.
+    """
+    items = await stac_search(
+        bbox=(-105.1, 39.6, -104.8, 39.9),
+        datetime_range=("2024-04-01T00:00:00Z", "2024-09-30T23:59:59Z"),
+        collections=["sentinel-2-l2a"],
+        limit=150,
+        api_url=KNOWN_STAC_ENDPOINTS["copernicus"],
+    )
+    assert len(items) == 150
+    assert len({it.id for it in items}) == 150
