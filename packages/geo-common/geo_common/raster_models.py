@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_serializer
 
 __all__ = [
     "GeoJSONGeometry",
@@ -146,9 +146,26 @@ class ZoneStat(BaseModel):
     ``statistics`` maps each requested statistic name to its value, or to
     ``None`` when the zone has no overlapping raster cells — the no-data
     indication (Requirement 8.8). ``no_data`` is a convenience flag that is
-    ``True`` exactly when every requested statistic is ``None``.
+    ``True`` exactly when every requested statistic is ``None``. ``hint``
+    explains a no-data result when the cause can be inferred (for example
+    longitude/latitude zones on a projected raster); it is omitted from the
+    serialized result when there is none.
     """
 
     zone_id: str
     statistics: Dict[str, Optional[float]]
     no_data: bool = False
+    hint: Optional[str] = Field(
+        default=None,
+        description=(
+            "Why every zone is no_data, when it can be inferred (for example "
+            "lon/lat zones on a projected raster)."
+        ),
+    )
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_hint(self, handler: Any) -> Any:
+        data = handler(self)
+        if self.hint is None and isinstance(data, dict):
+            data.pop("hint", None)
+        return data

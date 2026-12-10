@@ -6,8 +6,8 @@ capabilities (``read_window`` / ``band_math``):
 * :class:`PixelWindow` — a window expressed directly in pixel/raster
   coordinates (column/row offset plus width/height).
 * :class:`GeoWindow` — a window expressed as a georeferenced bounding box in the
-  asset's CRS; resolved to a pixel window using the asset's GeoTIFF
-  georeferencing tags.
+  asset's CRS, or in an optional ``crs`` that is transformed to it; resolved to
+  a pixel window using the asset's GeoTIFF georeferencing tags.
 * :class:`RasterArray` — the returned pixel block: per-band values for exactly
   the requested window, never more (Requirement 7.2).
 
@@ -44,16 +44,31 @@ class PixelWindow(BaseModel):
 
 
 class GeoWindow(BaseModel):
-    """A read window as a georeferenced bounding box in the asset's CRS.
+    """A read window as a georeferenced bounding box.
 
-    ``bbox`` is ``(min_x, min_y, max_x, max_y)`` in the asset's coordinate
-    reference system (degrees or projected units). ``min_x <= max_x`` and
-    ``min_y <= max_y`` must hold (Requirement 7.12). The reader resolves the
-    bbox to a pixel window via the asset's GeoTIFF georeferencing tags.
+    ``bbox`` is ``[min_x, min_y, max_x, max_y]`` in the file's CRS (for
+    Sentinel-2, UTM metres), or in ``crs`` when given, in which case it is
+    transformed to the file's CRS. There is no default CRS: without ``crs`` a
+    longitude/latitude box on a projected file is rejected with an error naming
+    the file's CRS. ``min_x <= max_x`` and ``min_y <= max_y`` must hold
+    (Requirement 7.12).
     """
 
-    bbox: Tuple[float, float, float, float]
-    crs: Optional[str] = None
+    bbox: Tuple[float, float, float, float] = Field(
+        description=(
+            "[min_x, min_y, max_x, max_y] in the file's CRS, or in crs when given."
+        )
+    )
+    crs: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional CRS of bbox as an authority code: EPSG:<number> (e.g. "
+            "'EPSG:4326'), ESRI:<number> or an OGC code such as 'OGC:CRS84'; "
+            "PROJ strings, WKT and PROJJSON are not accepted. The box is "
+            "transformed to the file's CRS. Omit it when the box is already in "
+            "the file's CRS; there is no default."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_ordering(self) -> "GeoWindow":

@@ -131,7 +131,29 @@ async def test_misaligned_grids_are_rejected() -> None:
             zones=_top_left_2x2_zone(),
             readers={8: RecordingByteRangeReader(nir_cog), 4: RecordingByteRangeReader(red_cog)},
         )
-    assert "grid" in str(exc.value).lower() or "align" in str(exc.value).lower()
+    message = str(exc.value)
+    assert "grid" in message.lower() or "align" in message.lower()
+    # The error names the same-resolution workaround (no resampling).
+    for text in ("B8A", "B11", "B12", "B08"):
+        assert text in message
+
+
+async def test_b8a_token_binds_in_zonal_band_math() -> None:
+    """A letter-suffixed token (Sentinel-2's B8A) binds its own asset."""
+    swir = [3.0] * 16
+    nir8a = [1.0] * 16
+    result = await zonal_band_math(
+        assets={"B11": "s3://demo/B11.tif", "B8A": "s3://demo/B8A.tif"},
+        expression="(B11 - B8A) / (B11 + B8A)",
+        zones=_top_left_2x2_zone(),
+        readers={
+            "B11": RecordingByteRangeReader(_single_band_cog(swir)),
+            "B8A": RecordingByteRangeReader(_single_band_cog(nir8a)),
+        },
+    )
+    assert result[0].no_data is False
+    assert result[0].statistics["count"] == pytest.approx(4.0)
+    assert result[0].statistics["mean"] == pytest.approx(0.5)
 
 
 async def test_bad_band_token_is_rejected() -> None:

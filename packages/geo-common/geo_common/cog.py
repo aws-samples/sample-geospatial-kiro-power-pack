@@ -56,6 +56,7 @@ __all__ = [
     "CogReader",
     "HttpRangeReader",
     "DEFAULT_S3_REGION",
+    "MAX_TILE_SAMPLES",
     "world_to_pixel",
     "resolve_window",
     "window_geotransform",
@@ -64,18 +65,25 @@ __all__ = [
 #: Default AWS region used when resolving an ``s3://`` URI to an HTTPS endpoint.
 DEFAULT_S3_REGION = "us-east-1"
 
+#: Most sample values one tile fetch may decode: tile width x tile height x the
+#: samples stored per pixel in that tile (all bands for a contiguous file, one
+#: for separate planes). 2048 x 2048 x 1 or 1024 x 1024 x 4. Tile dimensions
+#: come from the file, so this bounds the memory one tile read can take.
+MAX_TILE_SAMPLES = 4_194_304
+
 
 _LZW_CLEAR = 256
 _LZW_EOI = 257
 
 
-def _lzw_decode(data: bytes) -> bytes:
+def _lzw_decode(data: bytes, max_out: Optional[int] = None) -> bytes:
     """Decode TIFF-variant LZW (Predictor-independent), returning raw bytes.
 
     Follows the TIFF 6.0 LZW: MSB-first bit packing, 9→12-bit codes, ClearCode
     256 / EndOfInformation 257, and the TIFF "early change" quirk (the code width
     grows one code sooner than textbook LZW). Used to decompress LZW tiles such
-    as USGS 3DEP's.
+    as USGS 3DEP's. With ``max_out``, decoding stops once that many bytes are
+    produced and at most ``max_out`` bytes are returned.
     """
     out = bytearray()
     bitbuf = 0
@@ -101,7 +109,7 @@ def _lzw_decode(data: bytes) -> bytes:
 
     table = _init_table()
     old = -1
-    while True:
+    while max_out is None or len(out) < max_out:
         code = _next_code()
         if code == _LZW_EOI:
             break
@@ -127,6 +135,8 @@ def _lzw_decode(data: bytes) -> bytes:
         # TIFF early change: widen when the table is one short of the max code.
         if len(table) == (1 << code_width) - 1 and code_width < 12:
             code_width += 1
+    if max_out is not None and len(out) > max_out:
+        del out[max_out:]
     return bytes(out)
 
 
@@ -174,7 +184,16 @@ _TAG_SAMPLE_FORMAT = 339
 _TAG_MODEL_PIXEL_SCALE = 33550
 _TAG_MODEL_TIEPOINT = 33922
 _TAG_MODEL_TRANSFORMATION = 34264
+_TAG_GEO_KEY_DIRECTORY = 34735
 _TAG_GDAL_NODATA = 42113
+
+# GeoKeyDirectory key ids (GeoTIFF 1.0 / OGC 19-008) used to name the file's CRS.
+_GEOKEY_MODEL_TYPE = 1024  # GTModelTypeGeoKey: 1 projected, 2 geographic
+_GEOKEY_GEOGRAPHIC_TYPE = 2048  # GeographicTypeGeoKey: EPSG geographic CRS code
+_GEOKEY_PROJECTED_CS_TYPE = 3072  # ProjectedCSTypeGeoKey: EPSG projected CRS code
+_GEOKEY_USER_DEFINED = 32767
+_MODEL_TYPE_PROJECTED = 1
+_MODEL_TYPE_GEOGRAPHIC = 2
 
 _COMPRESSION_NONE = 1
 _COMPRESSION_LZW = 5  # TIFF LZW (used by USGS 3DEP COGs, among others)
@@ -190,8 +209,11 @@ class CogMetadata:
 
     Carries the grid geometry (image + tile dimensions), sample description
     (count, bit depth, sample format), tile index (offsets + byte counts),
-    optional nodata value, and optional georeferencing (a 6-element GDAL-style
-    geotransform) used to resolve a georeferenced window.
+    optional nodata value, optional georeferencing (a 6-element GDAL-style
+    geotransform) used to resolve a georeferenced window, and the CRS declared
+    in the GeoKeyDirectory: ``model_type`` (GTModelTypeGeoKey, 1 projected or
+    2 geographic) and ``epsg`` (the EPSG code, or ``None`` when the file
+    declares none or a user-defined CRS).
     """
 
     def __init__(
@@ -211,6 +233,8 @@ class CogMetadata:
         tile_byte_counts: List[int],
         nodata: Optional[float],
         geotransform: Optional[Tuple[float, float, float, float, float, float]],
+        epsg: Optional[int] = None,
+        model_type: Optional[int] = None,
     ) -> None:
         self.width = width
         self.height = height
@@ -226,6 +250,13 @@ class CogMetadata:
         self.tile_byte_counts = tile_byte_counts
         self.nodata = nodata
         self.geotransform = geotransform
+        self.epsg = epsg
+        self.model_type = model_type
+
+    @property
+    def crs(self) -> Optional[str]:
+        """The declared CRS as ``"EPSG:<code>"``, or ``None`` when not declared."""
+        return None if self.epsg is None else f"EPSG:{self.epsg}"
 
     @property
     def tiles_across(self) -> int:
@@ -391,6 +422,27 @@ class CogReader:
         predictor = first_int(_TAG_PREDICTOR, 1) or 1
         planar_config = first_int(_TAG_PLANAR_CONFIG, 1) or 1
 
+        if tile_width < 1 or tile_height < 1:
+            raise UpstreamError(
+                f"asset declares an empty tile size ({tile_width} x {tile_height})",
+                source=self._source_id,
+            )
+        samples_per_fetch = samples if planar_config == 1 else 1
+        tile_samples = tile_width * tile_height * samples_per_fetch
+        if tile_samples > MAX_TILE_SAMPLES:
+            raise UpstreamError(
+                f"asset tiles are {tile_width} x {tile_height} pixels x "
+                f"{samples_per_fetch} sample(s) = {tile_samples:,} values per tile, "
+                f"over the limit of {MAX_TILE_SAMPLES:,} values per tile read",
+                source=self._source_id,
+                detail={
+                    "tile_width": tile_width,
+                    "tile_height": tile_height,
+                    "samples": samples_per_fetch,
+                    "max_tile_samples": MAX_TILE_SAMPLES,
+                },
+            )
+
         if (
             compression != _COMPRESSION_NONE
             and compression != _COMPRESSION_LZW
@@ -431,6 +483,7 @@ class CogReader:
 
         nodata = self._parse_nodata(tags.get(_TAG_GDAL_NODATA))
         geotransform = self._parse_geotransform(tags)
+        model_type, epsg = self._parse_geokeys(tags.get(_TAG_GEO_KEY_DIRECTORY))
 
         return CogMetadata(
             width=width,
@@ -447,7 +500,53 @@ class CogReader:
             tile_byte_counts=tile_byte_counts,
             nodata=nodata,
             geotransform=geotransform,
+            epsg=epsg,
+            model_type=model_type,
         )
+
+    @staticmethod
+    def _parse_geokeys(
+        raw: Optional[List[object]],
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Return ``(model_type, epsg)`` from a GeoKeyDirectory SHORT array.
+
+        The directory is a header ``[version, revision, minor, n_keys]``
+        followed by ``n_keys`` entries ``[key_id, tiff_tag_location, count,
+        value]``. Only inline entries (location 0) are used; the three keys
+        read are GTModelType, ProjectedCSType and GeographicType. The EPSG
+        code comes from ProjectedCSType for a projected model and from
+        GeographicType for a geographic one; an undefined (0) or
+        user-defined (32767) code yields ``None``. A missing or malformed
+        directory yields ``(None, None)`` and never raises.
+        """
+        if not raw or len(raw) < 4:
+            return None, None
+        try:
+            values = [int(v) for v in raw]  # type: ignore[arg-type]
+        except (TypeError, ValueError, OverflowError):
+            return None, None
+        n_keys = values[3]
+        if n_keys < 0 or len(values) < 4 + 4 * n_keys:
+            return None, None
+        keys: Dict[int, int] = {}
+        for k in range(n_keys):
+            key_id, location, count, value = values[4 + 4 * k : 8 + 4 * k]
+            if location == 0 and count == 1:
+                keys[key_id] = value
+        model_type = keys.get(_GEOKEY_MODEL_TYPE)
+        if model_type == _MODEL_TYPE_PROJECTED:
+            code = keys.get(_GEOKEY_PROJECTED_CS_TYPE)
+        elif model_type == _MODEL_TYPE_GEOGRAPHIC:
+            code = keys.get(_GEOKEY_GEOGRAPHIC_TYPE)
+        elif model_type is None:
+            code = keys.get(_GEOKEY_PROJECTED_CS_TYPE) or keys.get(
+                _GEOKEY_GEOGRAPHIC_TYPE
+            )
+        else:
+            code = None
+        if code is None or code <= 0 or code == _GEOKEY_USER_DEFINED:
+            code = None
+        return model_type, code
 
     @staticmethod
     def _parse_nodata(raw: Optional[List[object]]) -> Optional[float]:
@@ -609,15 +708,28 @@ class CogReader:
             )
         offset = meta.tile_offsets[tile_index]
         byte_count = meta.tile_byte_counts[tile_index]
+        bps = meta.bits_per_sample // 8
+        expected = n_values * bps
+        # A real tile never needs more than its decoded size plus LZW's worst
+        # case expansion (12-bit codes for 8-bit input), so a larger declared
+        # byte count is refused before it is read.
+        max_bytes = 2 * expected + 1024
+        if byte_count > max_bytes:
+            raise UpstreamError(
+                f"tile {tile_index} declares {byte_count:,} bytes, more than the "
+                f"{max_bytes:,} a {expected:,}-byte tile can need",
+                source=self._source_id,
+                detail={"tile_index": tile_index, "byte_count": byte_count},
+            )
         raw = await self._source.read_range(offset, byte_count)
+        # Decompress at most the tile's own size: extra output is never used.
         if meta.compression in _COMPRESSION_DEFLATE:
-            raw = zlib.decompress(raw)
+            raw = zlib.decompressobj().decompress(raw, expected)
         elif meta.compression == _COMPRESSION_LZW:
-            raw = _lzw_decode(raw)
+            raw = _lzw_decode(raw, max_out=expected)
 
         char = self._struct_char(meta.bits_per_sample, meta.sample_format)
-        bps = meta.bits_per_sample // 8
-        payload = raw[: n_values * bps]
+        payload = raw[:expected]
 
         if meta.predictor == 3:
             # Floating-point predictor: differencing is applied to reordered

@@ -61,6 +61,8 @@ async def read_raster_grid(
     http: Optional[HttpClient] = None,
     region: str = DEFAULT_S3_REGION,
     reader: Optional[ByteRangeReader] = None,
+    max_values: Optional[int] = None,
+    budget_name: str = "max_values",
 ) -> RasterGrid:
     """Read a single-band georeferenced window of a raster into a grid.
 
@@ -77,12 +79,17 @@ async def read_raster_grid(
     http / region / reader:
         Shared client / S3 region / an explicit pre-built byte-range reader
         (used by tests with an in-memory asset).
+    max_values / budget_name:
+        Optional cap on the resolved window's width x height, checked after
+        the header is read and before any tile is fetched. ``budget_name`` is
+        the setting the error names. ``None`` (the default) means no cap.
 
     Raises
     ------
     ValidationError
-        For a malformed href, an out-of-range band, or an asset lacking the
-        georeferencing required to resolve a ``window_bbox``.
+        For a malformed href, an out-of-range band, an asset lacking the
+        georeferencing required to resolve a ``window_bbox``, or a window over
+        ``max_values``.
     NetworkError
         When the asset cannot be read from S3 after the shared client's retry
         attempts within the 30-second window (Requirement 12.6); local storage
@@ -129,6 +136,21 @@ async def read_raster_grid(
                     nodata=meta.nodata,
                     dtype=meta.dtype,
                     values=[],
+                )
+            n_values = width * height
+            if max_values is not None and n_values > max_values:
+                raise ValidationError(
+                    f"zone window is {width} x {height} pixels = {n_values:,} values, "
+                    f"over the limit of {max_values:,} ({budget_name}); split the "
+                    "zones into smaller, spatially compact groups",
+                    source=href,
+                    detail={
+                        "parameter": "zones",
+                        "values": n_values,
+                        "max_values": max_values,
+                        "width": width,
+                        "height": height,
+                    },
                 )
             band_data = await cog.read_window_pixels(
                 col_off=col_off,
