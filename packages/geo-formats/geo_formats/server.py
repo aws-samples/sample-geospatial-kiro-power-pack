@@ -33,6 +33,7 @@ from geo_common.models import (
 )
 from geo_common.server import BaseGeoServer
 
+from geo_formats.cog import cog_value_budget
 from geo_formats.cog import to_cog as _to_cog
 from geo_formats.geoparquet import to_geoparquet as _to_geoparquet
 from geo_formats.hrefs import HrefPolicy
@@ -104,6 +105,9 @@ class GeoFormatsServer(BaseGeoServer):
         # GEO_FORMATS_USE_AWS_CREDENTIALS, GEO_FORMATS_MAX_DOWNLOAD_BYTES or
         # GEO_ALLOW_PRIVATE_HOSTS fails startup here.
         self.href_policy = HrefPolicy.from_env(source=self.server_name)
+        # The to_cog source size limit (GEO_FORMATS_MAX_COG_VALUES), read once;
+        # a malformed value fails startup here.
+        self.max_cog_values = cog_value_budget(source=self.server_name)
         super().__init__(http=http)
         self.register_tool("to_cog", self.to_cog)
         self.register_tool("to_geoparquet", self.to_geoparquet)
@@ -133,6 +137,12 @@ class GeoFormatsServer(BaseGeoServer):
         path (an existing one must be a regular file) or ``s3://<bucket>/<key>``,
         written with the host's AWS credentials.
 
+        The conversion streams block by block, so memory does not grow with the
+        raster. A source whose header declares more than
+        ``GEO_FORMATS_MAX_COG_VALUES`` values (width x height x bands, default
+        1,073,741,824, a 32768 x 32768 raster) is refused before any pixel is
+        read.
+
         Validation errors for malformed/unreadable input propagate unchanged;
         on a write failure the conversion aborts, removes any partial output,
         and raises a taxonomy error (Requirement 12.7). Any other unexpected
@@ -145,6 +155,7 @@ class GeoFormatsServer(BaseGeoServer):
                 overviews=overviews,
                 source=self.server_name,
                 policy=self.href_policy,
+                max_values=self.max_cog_values,
             )
         except GeoError:
             raise

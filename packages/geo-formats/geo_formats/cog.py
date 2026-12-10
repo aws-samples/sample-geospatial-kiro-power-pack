@@ -6,6 +6,14 @@ MCP tool. It reads a source raster at ``src_href`` and writes a
 internally tiled, with overviews when the raster is large enough to warrant
 them (Requirement 8.4 — "with overviews").
 
+The conversion is a GDAL ``CreateCopy`` into the COG driver, so GDAL copies the
+raster block by block and memory stays within GDAL's block cache
+(``GDAL_CACHEMAX``, 5% of RAM unless the operator sets it) however large the
+raster is. A source whose header declares more than ``GEO_FORMATS_MAX_COG_VALUES``
+values (width x height x bands, default 1,073,741,824) is refused before any
+pixel is read, which bounds the time and disk a single call can use; a sparse
+GeoTIFF of a few KB can declare billions of pixels.
+
 The conversion is **lossless** (DEFLATE compression, no lossy quantization), so
 converting a raster to COG and reading it back yields, for every band, pixel
 values exactly equal to the source — including nodata-flagged pixels (design
@@ -37,6 +45,7 @@ import httpx
 
 from geo_common.errors import GeoError, UpstreamError, ValidationError
 
+from geo_formats._netguard import positive_int_from_env
 from geo_formats.hrefs import HrefPolicy, classify_destination, source_copy
 from geo_formats.models import FormatResult
 
@@ -45,6 +54,9 @@ __all__ = [
     "DEFAULT_COG_BLOCKSIZE",
     "DEFAULT_COG_COMPRESS",
     "SOURCE_DRIVERS",
+    "DEFAULT_MAX_COG_VALUES",
+    "MAX_COG_VALUES_ENV",
+    "cog_value_budget",
 ]
 
 #: COG internal tile size. 512 is the rasterio/GDAL COG default; tiling is what
@@ -63,6 +75,28 @@ DEFAULT_COG_COMPRESS: str = "DEFLATE"
 #: their metadata can reference external resources.
 SOURCE_DRIVERS = ("GTiff", "PNG", "JPEG", "HFA", "AAIGrid", "BMP", "GIF")
 
+#: Default limit on the source's declared size, width x height x bands:
+#: 32768 x 32768 values. A full 4-band Sentinel-2 tile (10980 x 10980 x 4,
+#: 482 M values) fits. The copy streams, so this bounds time and disk, not
+#: memory.
+DEFAULT_MAX_COG_VALUES = 1_073_741_824
+#: Environment variable that overrides :data:`DEFAULT_MAX_COG_VALUES`.
+MAX_COG_VALUES_ENV = "GEO_FORMATS_MAX_COG_VALUES"
+
+
+def cog_value_budget(
+    env=None, *, source: str = "geo-formats"
+) -> int:
+    """Return the source size limit from ``GEO_FORMATS_MAX_COG_VALUES``.
+
+    Unset or blank means :data:`DEFAULT_MAX_COG_VALUES`; anything that is not a
+    positive integer raises :class:`~geo_common.errors.ValidationError` naming
+    the variable.
+    """
+    return positive_int_from_env(
+        MAX_COG_VALUES_ENV, DEFAULT_MAX_COG_VALUES, env=env, source=source
+    )
+
 
 def to_cog(
     src_href: str,
@@ -74,6 +108,7 @@ def to_cog(
     source: str = "geo-formats",
     policy: Optional[HrefPolicy] = None,
     transport: Optional[httpx.BaseTransport] = None,
+    max_values: Optional[int] = None,
 ) -> FormatResult:
     """Convert the raster at ``src_href`` to a COG at ``dst_href`` (Req 8.4, 12.2).
 
@@ -94,8 +129,11 @@ def to_cog(
     replaces the guarded HTTP transport (tests only). A refused host raises
     :class:`~geo_formats._netguard.BlockedAddressError` and an oversized
     source :class:`~geo_formats._netguard.ResponseTooLargeError`.
+
+    ``max_values`` (default :func:`cog_value_budget`) limits the source's
+    declared width x height x bands; a larger source raises
+    :class:`~geo_common.errors.ValidationError` before any pixel is read.
     """
-    import rasterio
     from rasterio.errors import RasterioError, RasterioIOError
     from rasterio.shutil import copy as rio_copy
 
@@ -115,6 +153,14 @@ def to_cog(
     )
     if policy is None:
         policy = HrefPolicy.from_env(source=source)
+    if max_values is None:
+        max_values = cog_value_budget(source=source)
+    elif isinstance(max_values, bool) or not isinstance(max_values, int) or max_values <= 0:
+        raise ValidationError(
+            "max_values must be a positive integer, got %r" % (max_values,),
+            source=source,
+            detail={"parameter": "max_values"},
+        )
 
     # --- Read the source raster (malformed/unreadable source -> validation). ---
     with source_copy(
@@ -136,41 +182,37 @@ def to_cog(
                 original=text,
             ) from exc
         with src:
-            profile = src.profile.copy()
-            data = src.read()
             band_count = src.count
             src_nodata = src.nodata
+            _check_size(src, src_href=src_href, max_values=max_values, source=source)
 
-    profile.update(
-        driver="COG",
-        blocksize=blocksize,
-        compress=compress,
-    )
-    # The COG driver controls tiling/overviews itself; drop GTiff-only
-    # creation keys that would otherwise conflict with the COG driver.
-    for key in ("tiled", "blockxsize", "blockysize", "interleave"):
-        profile.pop(key, None)
-    profile["overviews"] = "AUTO" if overviews else "NONE"
-
-    # --- Write the COG, cleaning up any partial output on failure (Req 12.7). ---
-    existed_before = os.path.exists(dst_target)
-    try:
-        with rasterio.open(dst_target, "w", **profile) as dst:
-            dst.write(data)
-
-        overview_count = _overview_count(dst_target)
-    except GeoError:
-        _remove_partial(dst_target, existed_before=existed_before)
-        raise
-    except (RasterioError, RasterioIOError, OSError, ValueError) as exc:
-        _remove_partial(dst_target, existed_before=existed_before)
-        raise UpstreamError(
-            "failed to write Cloud-Optimized GeoTIFF to %r: %s"
-            % (dst_href, str(exc) or type(exc).__name__),
-            source=source,
-            detail={"dst_href": dst_href},
-            original=str(exc) or type(exc).__name__,
-        ) from exc
+            # --- Stream the COG, removing any partial output on failure (Req 12.7). ---
+            # GDAL CreateCopy reads and writes block by block, so the raster is
+            # never held in memory as a whole. The COG driver handles tiling
+            # and overviews itself.
+            existed_before = os.path.exists(dst_target)
+            try:
+                rio_copy(
+                    src,
+                    dst_target,
+                    driver="COG",
+                    BLOCKSIZE=blocksize,
+                    COMPRESS=compress,
+                    OVERVIEWS="AUTO" if overviews else "NONE",
+                )
+                overview_count = _overview_count(dst_target)
+            except GeoError:
+                _remove_partial(dst_target, existed_before=existed_before)
+                raise
+            except (RasterioError, RasterioIOError, OSError, ValueError) as exc:
+                _remove_partial(dst_target, existed_before=existed_before)
+                raise UpstreamError(
+                    "failed to write Cloud-Optimized GeoTIFF to %r: %s"
+                    % (dst_href, str(exc) or type(exc).__name__),
+                    source=source,
+                    detail={"dst_href": dst_href},
+                    original=str(exc) or type(exc).__name__,
+                ) from exc
 
     size_bytes = (
         os.path.getsize(dst_target)
@@ -193,6 +235,33 @@ def to_cog(
 
 
 _NOT_RECOGNIZED = "not recognized as being in a supported file format"
+
+
+def _check_size(src, *, src_href: str, max_values: int, source: str) -> None:
+    """Refuse a source whose header declares more than ``max_values`` values."""
+    values = int(src.width) * int(src.height) * int(src.count)
+    if values > max_values:
+        raise ValidationError(
+            "source raster %r is %d x %d pixels x %d band(s) = %s values, over "
+            "the limit of %s (%s); convert a smaller raster, or ask the "
+            "operator to raise the limit"
+            % (
+                src_href,
+                src.width,
+                src.height,
+                src.count,
+                format(values, ","),
+                format(max_values, ","),
+                MAX_COG_VALUES_ENV,
+            ),
+            source=source,
+            detail={
+                "parameter": "src_href",
+                "values": values,
+                "max_values": max_values,
+                "setting": MAX_COG_VALUES_ENV,
+            },
+        )
 
 
 def _open_source(path: str):
