@@ -20,6 +20,7 @@ import os
 import numpy as np
 import pytest
 import rasterio
+import rasterio.shutil
 from rasterio.transform import from_origin
 
 from geo_common.errors import GeoError, UpstreamError, ValidationError
@@ -119,18 +120,14 @@ async def test_to_cog_write_failure_aborts_and_cleans_up(server: GeoFormatsServe
     _write_source_raster(src)
 
     # Simulate a writer that fails *after* creating a partial output file.
-    real_open = rasterio.open
+    def flaky_copy(src, dst, *args, **kwargs):
+        with open(dst, "wb") as fh:
+            fh.write(b"partial")  # leave a partial artifact on disk
+        raise OSError("disk full")
 
-    def flaky_open(path, mode="r", *args, **kwargs):
-        if mode == "w":
-            with open(path, "wb") as fh:
-                fh.write(b"partial")  # leave a partial artifact on disk
-            raise OSError("disk full")
-        return real_open(path, mode, *args, **kwargs)
-
-    # cog.py does ``import rasterio`` inside the function, so patching the
-    # rasterio module's ``open`` is what the conversion will see.
-    monkeypatch.setattr(rasterio, "open", flaky_open)
+    # cog.py imports ``rasterio.shutil.copy`` inside the function, so patching
+    # the module attribute is what the streaming conversion will see.
+    monkeypatch.setattr(rasterio.shutil, "copy", flaky_copy)
 
     with pytest.raises(UpstreamError):
         await server.to_cog(src_href=src, dst_href=dst)

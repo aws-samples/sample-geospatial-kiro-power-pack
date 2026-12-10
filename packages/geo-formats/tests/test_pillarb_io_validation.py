@@ -28,6 +28,7 @@ import os
 import numpy as np
 import pytest
 import rasterio
+import rasterio.shutil
 from rasterio.transform import from_origin
 
 from geo_common.errors import UpstreamError, ValidationError
@@ -163,16 +164,12 @@ async def test_cog_failed_overwrite_preserves_existing_output(
     with open(dst, "wb") as fh:
         fh.write(b"PRE-EXISTING COG PLACEHOLDER")
 
-    real_open = rasterio.open
+    def flaky_copy(src, dst, *args, **kwargs):
+        with open(dst, "wb") as fh:
+            fh.write(b"partial")
+        raise OSError("disk full")
 
-    def flaky_open(path, mode="r", *args, **kwargs):
-        if mode == "w":
-            with open(path, "wb") as fh:
-                fh.write(b"partial")
-            raise OSError("disk full")
-        return real_open(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(rasterio, "open", flaky_open)
+    monkeypatch.setattr(rasterio.shutil, "copy", flaky_copy)
 
     with pytest.raises(UpstreamError):
         await server.to_cog(src_href=src, dst_href=dst)

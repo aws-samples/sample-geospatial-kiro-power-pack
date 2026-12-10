@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "geo-formats"
-version = "0.2.0"
-description = "Pillar B (expansion) MCP server: conversion and validation for COG, GeoParquet, Zarr, and COPC."
+version = "0.3.0"
+description = "Pillar B (expansion) MCP server: conversion to and validation of Cloud-Optimized GeoTIFF and GeoParquet."
 requires-python = ">=3.10"
 license = "MIT-0"
 authors = [{ name = "Geospatial Power Pack Contributors" }]
@@ -29,13 +29,13 @@ dependencies = [
     "rasterio>=1.3",
     "geopandas>=0.14",
     "shapely>=2.0",
-    "pyarrow>=12",
+    "pyarrow>=14.0.1",
     "mcp>=1.0,<2",
 ]
 
-# Optional: read vector sources from remote object stores (s3://, gs://, http(s)://)
-# for to_geoparquet's `src`. The default install reads local paths only; this
-# extra adds the fsspec backends geopandas uses for remote reads.
+# Optional fsspec backends. to_geoparquet no longer needs them for `src`:
+# s3:// and http(s):// sources are read through pyarrow and the address guard,
+# and other remote schemes are refused.
 remote = ["fsspec>=2023.1", "s3fs>=2023.1", "aiohttp>=3.9"]
 dev = ["pytest>=8.0,<9", "pytest-asyncio>=0.23,<1", "hypothesis>=6.100"]
 

@@ -2,11 +2,11 @@
 
 The MCP tool advertises ``src`` as an inline ``FeatureCollection`` *or* a path/
 href (schema fix in geo-common). These cover the engine side: a local
-``.geojson`` path round-trips, and a remote href without the optional ``remote``
-backend fails with a clear, actionable validation error rather than a confusing
-"does not exist".
+``.geojson`` path round-trips, and a scheme geo-formats does not read fails with
+a clear validation error naming ``src`` rather than a confusing "does not
+exist". The remote forms (``s3://``, ``http(s)://``) are covered in
+``test_conversion_hrefs.py``.
 """
-
 from __future__ import annotations
 
 import json
@@ -15,15 +15,7 @@ import pytest
 
 from geo_common.errors import ValidationError
 
-from geo_formats.geoparquet import _is_remote, to_geoparquet
-
-
-def test_is_remote_detects_object_store_and_url_schemes() -> None:
-    assert _is_remote("s3://amzn-s3-demo-bucket/x.parquet")
-    assert _is_remote("https://example.com/data/x.geojson")
-    assert _is_remote("gs://bucket/x.parquet")
-    assert not _is_remote("/tmp/local/x.geojson")
-    assert not _is_remote("relative/path/x.parquet")
+from geo_formats.geoparquet import to_geoparquet
 
 
 def test_local_geojson_path_is_read_and_converted(tmp_path) -> None:
@@ -50,16 +42,17 @@ def test_local_geojson_path_is_read_and_converted(tmp_path) -> None:
     assert dst.exists()
 
 
-def test_remote_href_without_backend_raises_actionable_error(tmp_path) -> None:
-    """A remote href without the optional 'remote' extra errors clearly."""
+@pytest.mark.parametrize(
+    "href",
+    ["gs://bucket/x.parquet", "az://container/x.geojson", "abfs://c@acct/x.json"],
+)
+def test_other_remote_schemes_are_refused(tmp_path, href: str) -> None:
+    """Schemes that make fsspec look for cloud credentials are not read."""
     with pytest.raises(ValidationError) as excinfo:
-        to_geoparquet(
-            "s3://amzn-s3-demo-bucket/features.geojson",
-            str(tmp_path / "out.parquet"),
-        )
-    message = str(excinfo.value).lower()
-    assert "remote" in message
+        to_geoparquet(href, str(tmp_path / "out.parquet"))
+    assert "src must be a local file path" in str(excinfo.value)
     assert excinfo.value.detail.get("parameter") == "src"
+    assert not (tmp_path / "out.parquet").exists()
 
 
 from hypothesis import HealthCheck, given, settings
