@@ -10,7 +10,7 @@ Values from live catalogs vary by date; the shapes below are what a correct resu
 
 **Tool:** `geo-stac` → `stac_search(bbox=[-105.11, 39.61, -104.60, 39.91], datetime_range=[<start>, <end>], collections=["sentinel-2-l2a"], max_cloud_coverage=20, sortby="eo:cloud_cover", summary=true, assets=["red", "nir"])` on Element84 Earth Search. The catalog applies the cloud filter (`eo:cloud_cover` ≤ 20) and returns the least cloudy scenes first. `summary=true` keeps each result small.
 
-**Expected output (shape):** a list of scenes, each with:
+**Expected output (shape):** an object with `number_matched` (how many scenes the catalog matched), `returned`, `truncated` (whether `limit` cut the list short) and `items`, a list of scenes, each with:
 - `id` (e.g. `S2B_13TEE_20240606_0_L2A`)
 - `datetime`
 - `cloud_cover` (≤ 20; a full item, without `summary`, has it as `properties["eo:cloud_cover"]`)
@@ -37,7 +37,7 @@ About 20 items is normal for a 30-day window over the city: June 2024 returned 2
 
 **Prompt:** *"Find all Sentinel-2 scenes over Denver from January 2024 to June 2024 with less than 30% cloud cover. How many scenes are available?"*
 
-**Tool:** `geo-stac` → `stac_search(..., datetime_range=["2024-01-01", "2024-06-30"], max_cloud_coverage=30, summary=true, limit=500)`. The default `limit` is 100, so pass a higher one (up to 1,000) to count everything; the tool pages through the catalog automatically.
+**Tool:** `geo-stac` → `stac_search(..., datetime_range=["2024-01-01", "2024-06-30"], max_cloud_coverage=30, summary=true, limit=500)`. The default `limit` is 100, so pass a higher one (up to 1,000) to get every scene; the tool pages through the catalog automatically. `number_matched` gives the total directly, and `truncated: false` confirms `items` holds every match. With the default limit, the result says `truncated: true` and holds only the newest 100 scenes, so counts per month from it would miss the earliest months.
 
 **Expected output:** a count with dates spread across the period. On the exercise AOI `[-105.11, 39.61, -104.60, 39.91]`, Earth Search matched **158 items** with ≤ 30% cloud for January-June 2024 (292 without the filter), across 51 acquisition dates and four MGRS tiles (measured 2026-12-09). Group the results by date, or keep one `mgrs_tile`, to count distinct overpasses. This is the temporal baseline the change-detection labs reuse.
 

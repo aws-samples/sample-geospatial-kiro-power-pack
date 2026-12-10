@@ -7,9 +7,14 @@ adapts it to the Power Pack conventions.
 
 Behavior contract (design.md "Pillar A — Data Connectors"):
 
-* :func:`stac_search` returns matching items, **each** carrying its asset
-  references and its spatial + temporal metadata (Requirement 7.1), or, with
+* :func:`stac_search_result` (the ``stac_search`` MCP tool) returns a
+  :class:`StacItemSearchResult`: the catalog's match count
+  (``number_matched``, ``None`` when the catalog does not report one), how
+  many items were returned, whether ``limit`` cut the result short
+  (``truncated``), and the items, **each** carrying its asset references
+  and its spatial + temporal metadata (Requirement 7.1), or, with
   ``summary=True``, a compact :class:`StacItemSummary` per item.
+  :func:`stac_search` returns only the item list, for library callers.
 * It returns **at most** the configured maximum of :data:`MAX_ITEMS` (1,000)
   items per call, clamping a larger requested ``limit`` down to the cap
   (Requirement 7.1). The default ``limit`` is :data:`DEFAULT_LIMIT` (100).
@@ -69,7 +74,9 @@ from geo_common.http import HttpClient
 __all__ = [
     "StacItem",
     "StacItemSummary",
+    "StacItemSearchResult",
     "stac_search",
+    "stac_search_result",
     "stac_search_multi",
     "StacSourceStatus",
     "StacSearchResult",
@@ -209,6 +216,38 @@ class StacItemSummary(BaseModel):
     )
 
 
+class StacItemSearchResult(BaseModel):
+    """The result of :func:`stac_search_result` and of the ``stac_search`` MCP tool.
+
+    The counts come before ``items`` so that a preview of a large result still
+    shows them.
+    """
+
+    number_matched: Optional[int] = Field(
+        default=None,
+        description=(
+            "Total items the catalog says match the search ('numberMatched' or "
+            "'context.matched'), or null when the catalog does not report a "
+            "count (Planetary Computer and Copernicus do not)."
+        ),
+    )
+    returned: int = Field(description="Number of items in 'items'.")
+    truncated: bool = Field(
+        description=(
+            "True when more items matched than 'limit' allowed, so 'items' is "
+            "not the full result. Catalogs return the newest items first, so "
+            "the items left out are the oldest. Raise 'limit' (at most 1,000) "
+            "or search shorter periods to get them. For a catalog that reports "
+            "no count, this is also true when exactly 'limit' items matched "
+            "and the catalog still offered another page."
+        )
+    )
+    items: List[Union[StacItem, StacItemSummary]] = Field(
+        default_factory=list,
+        description="The returned items: full STAC items, or summaries with summary=true.",
+    )
+
+
 async def stac_search(
     *,
     bbox: Tuple[float, float, float, float],
@@ -223,7 +262,47 @@ async def stac_search(
     assets: Optional[List[str]] = None,
     page_size: int = PAGE_SIZE_MAX,
 ) -> List[Union[StacItem, StacItemSummary]]:
+    """Search a STAC catalog and return only the items.
+
+    Same parameters, paging and errors as :func:`stac_search_result`, which
+    also reports the catalog's match count and whether ``limit`` cut the
+    result short. Use that function (as the ``stac_search`` MCP tool does)
+    whenever the caller needs to know whether it has every match.
+    """
+    result = await stac_search_result(
+        bbox=bbox,
+        datetime_range=datetime_range,
+        collections=collections,
+        limit=limit,
+        http=http,
+        api_url=api_url,
+        max_cloud_coverage=max_cloud_coverage,
+        sortby=sortby,
+        summary=summary,
+        assets=assets,
+        page_size=page_size,
+    )
+    return result.items
+
+
+async def stac_search_result(
+    *,
+    bbox: Tuple[float, float, float, float],
+    datetime_range: Tuple[str, str],
+    collections: Optional[List[str]] = None,
+    limit: int = DEFAULT_LIMIT,
+    http: Optional[HttpClient] = None,
+    api_url: str = DEFAULT_STAC_API_URL,
+    max_cloud_coverage: Optional[float] = None,
+    sortby: Optional[str] = None,
+    summary: bool = False,
+    assets: Optional[List[str]] = None,
+    page_size: int = PAGE_SIZE_MAX,
+) -> StacItemSearchResult:
     """Search a STAC catalog by spatial + temporal parameters.
+
+    Returns the items together with the catalog's match count and whether
+    ``limit`` cut the result short (see :class:`StacItemSearchResult`).
 
     Results are paged: each request asks for at most ``page_size`` items and
     the search follows the catalog's ``rel="next"`` link until ``limit`` items
@@ -280,9 +359,14 @@ async def stac_search(
 
     Returns
     -------
-    list[StacItem] | list[StacItemSummary]
-        Matching items (at most :data:`MAX_ITEMS`), each with asset references
-        and spatio-temporal metadata (Requirement 7.1), or their summaries.
+    StacItemSearchResult
+        ``items`` (at most :data:`MAX_ITEMS`), each with asset references and
+        spatio-temporal metadata (Requirement 7.1), or their summaries;
+        ``returned``; ``number_matched`` (``None`` when the catalog reports no
+        count); and ``truncated``, which is ``True`` when the search stopped at
+        ``limit`` while more items matched: a page held more items than were
+        taken, or the catalog's count exceeds the items seen, or (with no
+        count) the catalog still offered a next page.
 
     Raises
     ------
@@ -337,6 +421,8 @@ async def stac_search(
 
     items: List[StacItem] = []
     seen_features = 0
+    number_matched: Optional[int] = None
+    truncated = False
     owns_client = http is None
     client = http if http is not None else HttpClient()
     try:
@@ -354,16 +440,32 @@ async def stac_search(
             if not isinstance(features, list):
                 features = []
             seen_features += len(features)
+            matched = _number_matched(payload)
+            if number_matched is None and matched is not None:
+                number_matched = matched
 
             before = len(items)
+            consumed = 0
             for feature in features:
                 if len(items) >= effective_limit:
                     break
+                consumed += 1
                 item = _feature_to_item(feature, query_bbox=validated_bbox)
                 if item is not None:
                     items.append(item)
 
-            if len(items) >= effective_limit or not features:
+            if len(items) >= effective_limit:
+                # Stopped by ``limit``: say whether more items matched.
+                if consumed < len(features):
+                    truncated = True
+                elif number_matched is not None:
+                    truncated = number_matched > seen_features
+                else:
+                    truncated = (
+                        _next_request(payload, current_body=request_body) is not None
+                    )
+                break
+            if not features:
                 break
             if len(items) == before:
                 # A page that adds no items (e.g. features without ids) ends
@@ -372,7 +474,6 @@ async def stac_search(
             requested = _requested_page_limit(method, url, request_body)
             if requested is not None and len(features) < requested:
                 break
-            matched = _number_matched(payload)
             if matched is not None and seen_features >= matched:
                 break
             following = _next_request(payload, current_body=request_body)
@@ -417,14 +518,22 @@ async def stac_search(
         if owns_client:
             await client.aclose()
 
+    returned: List[Union[StacItem, StacItemSummary]]
     if want_summary:
-        return [_summarize(item, asset_keys or []) for item in items]
-    if asset_keys is not None:
-        return [
+        returned = [_summarize(item, asset_keys or []) for item in items]
+    elif asset_keys is not None:
+        returned = [
             item.model_copy(update={"assets": _select_assets(item.assets, asset_keys)})
             for item in items
         ]
-    return list(items)
+    else:
+        returned = list(items)
+    return StacItemSearchResult(
+        number_matched=number_matched,
+        returned=len(returned),
+        truncated=truncated,
+        items=returned,
+    )
 
 
 def _origin(url: str) -> Tuple[str, str, int]:
@@ -554,7 +663,10 @@ class StacSourceStatus(BaseModel):
 
     ``status`` is ``"ok"`` (the source responded; ``count`` items contributed)
     or ``"error"`` (the source was unavailable; ``error``/``category`` describe
-    the taxonomy-classified failure). Graceful degradation: a failed source does
+    the taxonomy-classified failure). For an ``ok`` source, ``number_matched``
+    is the catalog's match count (``None`` when it reports none) and
+    ``truncated`` says whether ``limit`` stopped that catalog's search while
+    more items matched. Graceful degradation: a failed source does
     not fail the whole search - it is reported here and the search is marked
     ``partial``.
     """
@@ -563,6 +675,8 @@ class StacSourceStatus(BaseModel):
     url: str
     status: str
     count: int = 0
+    number_matched: Optional[int] = None
+    truncated: bool = False
     error: Optional[str] = None
     category: Optional[str] = None
 
@@ -571,14 +685,20 @@ class StacSearchResult(BaseModel):
     """The result of a federated STAC search across multiple catalogs.
 
     ``items`` are the merged, de-duplicated matches (capped at the limit);
-    ``sources`` reports each queried catalog's outcome; ``partial`` is ``True``
-    when **any** source failed, so callers can tell a complete result from a
-    degraded one (Requirement 7.11-style graceful degradation with provenance).
+    ``returned`` is their number; ``truncated`` is ``True`` when more matches
+    exist than were returned, because the merge stopped at ``limit`` or a
+    catalog's own search did; ``sources`` reports each queried catalog's
+    outcome; ``partial`` is ``True`` when **any** source failed, so callers can
+    tell a complete result from a degraded one (Requirement 7.11-style graceful
+    degradation with provenance). The counts come before ``items`` so that a
+    preview of a large result still shows them.
     """
 
-    items: List[StacItem] = Field(default_factory=list)
-    sources: List[StacSourceStatus] = Field(default_factory=list)
+    returned: int = 0
+    truncated: bool = False
     partial: bool = False
+    sources: List[StacSourceStatus] = Field(default_factory=list)
+    items: List[StacItem] = Field(default_factory=list)
 
 
 #: Accepted de-duplication modes for :func:`stac_search_multi`.
@@ -720,7 +840,7 @@ async def stac_search_multi(
 
     async def _one(name: str, url: str):
         try:
-            found = await stac_search(
+            found = await stac_search_result(
                 bbox=bbox,
                 datetime_range=datetime_range,
                 collections=collections,
@@ -767,6 +887,7 @@ async def stac_search_multi(
     # First pass: record per-source outcomes (and mark failures partial), and
     # collect each ok source's items as a queue for the round-robin merge.
     ok_queues: List[Tuple[str, List[StacItem]]] = []
+    found_by_name: Dict[str, StacItemSearchResult] = {}
     for name, url, found, exc in results:
         if exc is not None:
             partial = True
@@ -780,7 +901,8 @@ async def stac_search_multi(
                 )
             )
         else:
-            ok_queues.append((name, list(found or [])))
+            found_by_name[name] = found
+            ok_queues.append((name, list(found.items)))
 
     # Round-robin merge: take one item from each ok source in turn, so every
     # reachable catalog is represented under a small ``limit`` rather than the
@@ -811,17 +933,40 @@ async def stac_search_multi(
         if not advanced:
             break  # every source exhausted
 
+    # The merge cut the result if any source still holds an item that is not a
+    # duplicate of one already merged.
+    merge_cut = any(
+        not _is_duplicate(item)
+        for name, queue in ok_queues
+        for item in queue[cursors[name]:]
+    )
+    source_cut = False
     for name, _ in ok_queues:
         url = next(u for n, u, _f, _e in results if n == name)
+        found = found_by_name[name]
+        source_cut = source_cut or found.truncated
         sources.append(
-            StacSourceStatus(name=name, url=url, status="ok", count=contributed[name])
+            StacSourceStatus(
+                name=name,
+                url=url,
+                status="ok",
+                count=contributed[name],
+                number_matched=found.number_matched,
+                truncated=found.truncated,
+            )
         )
 
     # Preserve the configured source order in the provenance list.
     order = {name: i for i, name in enumerate(targets)}
     sources.sort(key=lambda s: order.get(s.name, len(order)))
 
-    return StacSearchResult(items=merged, sources=sources, partial=partial)
+    return StacSearchResult(
+        returned=len(merged),
+        truncated=merge_cut or source_cut,
+        partial=partial,
+        sources=sources,
+        items=merged,
+    )
 
 
 class CollectionInfo(BaseModel):

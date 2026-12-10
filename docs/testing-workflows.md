@@ -121,7 +121,7 @@ The four MVP servers (`geo-ops`, `geo-stac`, `geo-vector`,
 |---|--------|-----------|--------|
 | P1 | "Reproject the point [-122.4194, 37.7749] from EPSG:4326 to EPSG:3857." | `geo-ops` `transform_crs` | A point near `[-13,627,665, 4,547,000]` |
 | P2 | "Is this polygon valid? `{type:Polygon, coordinates:[[[0,0],[1,1],[1,0],[0,1],[0,0]]]}`" | `geo-ops` `validate_geometry` | Reported invalid (self-intersection) with a reason |
-| P3 | "Search STAC for Sentinel-2 imagery over bbox -122.5,37.7,-122.3,37.9 in Jan 2024, limit 5." | `geo-stac` `stac_search` | Up to 5 items with assets + datetime |
+| P3 | "Search STAC for Sentinel-2 imagery over bbox -122.5,37.7,-122.3,37.9 in Jan 2024, limit 5." | `geo-stac` `stac_search` | `items` with up to 5 entries (assets + datetime), plus `number_matched` (the catalog's count), `returned` and `truncated` (`true` when more than 5 matched) |
 | P4 | "Get OpenStreetMap features for bbox `-122.4200,37.7790,-122.4190,37.7798` filtered to the `amenity` layer." | `geo-vector` `vector_features` | A small FeatureCollection (a handful of `amenity` nodes) |
 | P5 | "Embed a 64x64x3 GTiff tile (no inline pixel data) with the Clay model, then run change detection between that embedding and an identical copy of it." | `geo-foundation-models` `embed_tile` + `detect_change` | A 768-d Clay embedding, and change `0.0` for identical embeddings |
 | P6 | "Segment a 16x16 GTiff tile (no inline pixel data) with the SAMGeo segmenter." | `geo-foundation-models` `segment` | A `SegmentationMask` covering the tile (one whole-tile segment when no pixel data) |
@@ -285,7 +285,7 @@ servers — reconnect the affected ones. Live calls, so values vary.
 | P38 | "Compute 5- and 10-minute driving isochrones from [-122.4194, 37.7749]." | `geo-geocode-route` `isochrone` | A GeoJSON `FeatureCollection` of reachability polygons, one per contour (via Valhalla) |
 | P39 | "Species occurrences for bbox -122.45,37.74,-122.39,37.80, taxon 'Aves', limit 5, source iNaturalist." | `geo-biodiversity` `species_occurrences` (iNaturalist) | Up to 5 iNaturalist records (`source: inaturalist`) |
 | P40 | "Weather observations at longitude -77.04, latitude 38.90 for the last 3 days, source nws." | `geo-weather-climate` `observations` (NWS) | Recent `api.weather.gov` station observations (empty for a non-US point or an old range) |
-| P41 | "Search STAC across multiple endpoints for the `sentinel-2-l2a` collection over bbox -122.5,37.7,-122.3,37.9 in Jan 2024, limit 20." | `geo-stac` `stac_search_multi` | A round-robin-merged result: Earth Search, Planetary Computer, and Copernicus all contribute, de-duplicated, with per-endpoint provenance in `sources` |
+| P41 | "Search STAC across multiple endpoints for the `sentinel-2-l2a` collection over bbox -122.5,37.7,-122.3,37.9 in Jan 2024, limit 20." | `geo-stac` `stac_search_multi` | A round-robin-merged result: Earth Search, Planetary Computer, and Copernicus all contribute, de-duplicated, with per-endpoint provenance in `sources` (each with `count`, `number_matched` and `truncated`) and top-level `returned`/`truncated` |
 
 **Guard checks**
 

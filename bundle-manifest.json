@@ -1,7 +1,7 @@
 {
   "power": "kiro-geospatial",
   "displayName": "Geospatial Power Pack",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A modular Kiro Power giving developers unified, AI-assisted access to the fragmented geospatial landscape across open, free-tier, and proprietary sources. Built on a dual-fragmentation framing where data access (Pillar A) and processing/compute (Pillar B) receive equal weight, plus a GeoAI pillar (Pillar C).",
   "credentialSurface": "mcp.json",
   "enums": {

@@ -141,9 +141,11 @@ async def test_summary_through_server_tool_call() -> None:
             "max_cloud_coverage": 50,
             "sortby": "eo:cloud_cover",
         }
-        items = await tool.func(**coerce_tool_arguments(tool.func, arguments))
+        result = await tool.func(**coerce_tool_arguments(tool.func, arguments))
     finally:
         await server.aclose()
+    items = result.items
+    assert result.returned == len(items) and result.truncated is False
 
     assert items and all(isinstance(item, StacItemSummary) for item in items)
     assert all(item.cloud_cover <= 50 for item in items)
