@@ -29,7 +29,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0,<9", "pytest-asyncio>=0.23,<1", "hypothesis>=6.100"]
+dev = ["pytest>=9.0.3,<10", "pytest-asyncio>=1.3,<2", "hypothesis>=6.100"]
 # Light real-COPC/LAZ read backend (LaspyCopcBackend): pure-Python laspy plus
 # the lazrs Rust wheel - no native GDAL/PDAL. Reads standards-compliant
 # .copc.laz (octree-windowed) and plain LAS/LAZ, and writes interoperable LAZ.
