@@ -328,13 +328,14 @@ async def test_server_default_limit_sends_page_of_100() -> None:
     fake = FakeEarthSearch(291, max_page=267)
     server = GeoStacServer(http=_client(fake))
     try:
-        items = await server.stac_search(bbox=BBOX, datetime_range=RANGE)
+        result = await server.stac_search(bbox=BBOX, datetime_range=RANGE)
     finally:
         await server.aclose()
 
-    assert len(items) == 100
+    assert (result.number_matched, result.returned, result.truncated) == (291, 100, True)
+    assert len(result.items) == 100
     assert [body["limit"] for body in fake.requests] == [100]
-    assert all(isinstance(item, StacItem) for item in items)
+    assert all(isinstance(item, StacItem) for item in result.items)
 
 
 def test_server_tool_schema_exposes_new_params() -> None:

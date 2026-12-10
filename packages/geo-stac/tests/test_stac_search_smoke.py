@@ -98,7 +98,7 @@ async def test_server_search_returns_items_with_assets_and_spatiotemporal_metada
     carry asset references and spatial + temporal metadata."""
     server = _server_returning(_collection([_sentinel_feature("S2-1"), _sentinel_feature("S2-2")]))
     try:
-        items = await server.stac_search(bbox=SF_BBOX, datetime_range=SF_RANGE)
+        items = (await server.stac_search(bbox=SF_BBOX, datetime_range=SF_RANGE)).items
     finally:
         await server.aclose()
 
@@ -129,12 +129,14 @@ async def test_server_search_invoked_through_tool_registry() -> None:
     try:
         assert "stac_search" in server.tool_names()
         tool = server.get_tool("stac_search")
-        items = await tool.func(
-            bbox=SF_BBOX,
-            datetime_range=SF_RANGE,
-            collections=["sentinel-2-l2a"],
-            limit=25,
-        )
+        items = (
+            await tool.func(
+                bbox=SF_BBOX,
+                datetime_range=SF_RANGE,
+                collections=["sentinel-2-l2a"],
+                limit=25,
+            )
+        ).items
     finally:
         await server.aclose()
 
@@ -153,7 +155,7 @@ async def test_server_search_preserves_interval_temporal_metadata() -> None:
     time (start_datetime) and assets through the end-to-end server path."""
     server = _server_returning(_collection([_interval_feature("LS-1")]))
     try:
-        items = await server.stac_search(bbox=ALPS_BBOX, datetime_range=ALPS_RANGE)
+        items = (await server.stac_search(bbox=ALPS_BBOX, datetime_range=ALPS_RANGE)).items
     finally:
         await server.aclose()
 

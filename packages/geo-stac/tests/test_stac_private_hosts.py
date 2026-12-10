@@ -156,7 +156,8 @@ async def test_oversized_search_page_is_an_upstream_error(content_length: bool) 
 async def test_page_under_the_cap_is_read() -> None:
     backend = _RecordingBackend([_http("200 OK", b'{"features": []}')])
     server = _guarded_server(backend, max_response_bytes=1024, resolver=_public)
-    assert await server.stac_search(bbox=BBOX, datetime_range=RANGE) == []
+    result = await server.stac_search(bbox=BBOX, datetime_range=RANGE)
+    assert (result.items, result.returned, result.truncated) == ([], 0, False)
     await server.aclose()
     assert backend.connects == [("93.184.216.34", 443)]
 
