@@ -119,10 +119,12 @@ no longer matches.
     return **nothing without a `collections` filter** — always pass
     `collections` when targeting them (e.g. `["sentinel-2-l2a"]`,
     `["HLSS30_2.0"]`).
-  - **Copernicus Data Space** here serves **CLMS land-monitoring + Copernicus
-    Contributing Missions** products (burned area, FAPAR/LAI, land cover…),
-    **not** raw Sentinel scenes — for Sentinel-2 use Earth Search or Planetary
-    Computer.
+  - **Copernicus Data Space** serves Sentinel missions (`sentinel-2-l2a`,
+    `sentinel-1-grd`, …) as well as **CLMS land-monitoring + Copernicus
+    Contributing Missions** products (burned area, FAPAR/LAI, land cover…).
+    Pass a `collections` filter. Its item ids and asset keys differ from Earth
+    Search's (`S2B_MSIL2A_…`, `B04_10m`), so prefer Earth Search for the
+    Sentinel-2 COG workflows in this pack.
   - **Collection ids differ per catalog**, so one `collections=[...]` in
     `stac_search_multi` only matches the catalogs using those ids (Earth Search
     and Planetary Computer share `sentinel-2-l2a`; USGS uses `landsat-c2l2-sr`).
