@@ -62,6 +62,15 @@ and one or more **Assets**. An **Asset** is a pointer (href) to actual data
   Paging follows `next` links only on the catalog's own scheme, host and
   port; a cross-host `next` link is an error that names both hosts. A catalog
   that keeps returning `next` links past `limit` also stops with an error.
+- `stac_search` returns `{number_matched, returned, truncated, items}`.
+  **Check `truncated` before counting or summarizing.** Catalogs return the
+  newest items first, so a truncated result is missing the oldest dates, and
+  per-month counts from it are wrong. Use `number_matched` for the total
+  (it is `null` for catalogs that report no count, such as Planetary
+  Computer and Copernicus), and raise `limit` (at most 1,000, with
+  `summary=true`) or search each period separately for per-period counts.
+  `stac_search_multi` reports `returned` and `truncated` the same way, plus
+  each catalog's `number_matched` and `truncated` in `sources`.
 - A catalog rejection (HTTP 4xx, for example a timestamp without a time zone)
   is an error, not an empty result; fix the request rather than treating it as
   "no data".

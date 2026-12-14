@@ -29,6 +29,7 @@ from geo_stac.search import (
     stac_search,
     stac_search_multi,
 )
+from geo_stac.server import GeoStacServer
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_LIVE_STAC") != "1",
@@ -175,3 +176,37 @@ async def test_l8_multi_keeps_earth_search() -> None:
     assert result.partial is False
     assert source.status == "ok"
     assert source.count == len(result.items) > 0
+
+
+
+async def test_live_default_limit_reports_the_match_count_and_truncation() -> None:
+    """The 0.4.0 report: the season search under 20% cloud matched 160 (on
+    2026-12-10) but returned 100 with nothing to say so. The tool now reports
+    the catalog's count and ``truncated``; ``limit=500`` returns every match."""
+    arguments = dict(
+        bbox=BBOX,
+        datetime_range=SEASON,
+        collections=COLLECTIONS,
+        max_cloud_coverage=20,
+        summary=True,
+    )
+    server = GeoStacServer()
+    try:
+        default = await server.stac_search(**arguments)
+        full = await server.stac_search(**arguments, limit=500)
+    finally:
+        await server.aclose()
+    months: Dict[str, int] = {}
+    for item in full.items:
+        months[item.datetime[:7]] = months.get(item.datetime[:7], 0) + 1
+    print(
+        "\nL7 default: number_matched=%s returned=%d truncated=%s | limit=500: "
+        "returned=%d truncated=%s | per month %s"
+        % (default.number_matched, default.returned, default.truncated,
+           full.returned, full.truncated, dict(sorted(months.items())))
+    )
+    assert default.number_matched is not None and default.number_matched > 100
+    assert (default.returned, default.truncated) == (100, True)
+    assert full.number_matched == default.number_matched
+    assert (full.returned, full.truncated) == (full.number_matched, False)
+    assert tool_result_to_text(default).startswith('{"number_matched": ')

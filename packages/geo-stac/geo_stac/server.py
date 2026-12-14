@@ -25,7 +25,7 @@ This module also fulfils the catalog/credential/error contract for ``geo-stac``
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 
 from geo_common.errors import (
     AuthenticationError,
@@ -51,11 +51,10 @@ from geo_stac.search import (
     DEFAULT_STAC_API_URL,
     KNOWN_STAC_ENDPOINTS,
     CollectionList,
-    StacItem,
-    StacItemSummary,
+    StacItemSearchResult,
     StacSearchResult,
     list_collections,
-    stac_search,
+    stac_search_result,
     stac_search_multi,
 )
 
@@ -95,7 +94,7 @@ class GeoStacServer(BaseGeoServer):
 
     pillar = "A"
     server_name = "geo-stac"
-    version = "0.4.0"
+    version = "0.5.0"
 
     #: ``geo-stac`` wraps open STAC APIs (Requirement 7.9 MVP). The two keys
     #: below are *Optional*: open access works without them, but configuring
@@ -242,18 +241,29 @@ class GeoStacServer(BaseGeoServer):
         sortby: Optional[str] = None,
         summary: bool = False,
         assets: Optional[List[str]] = None,
-    ) -> List[Union[StacItem, StacItemSummary]]:
+    ) -> StacItemSearchResult:
         """Search the configured STAC catalog (see :func:`geo_stac.search.stac_search`).
 
         ``bbox`` is ``(west, south, east, north)`` in EPSG:4326 degrees and
         ``datetime_range`` is ``(start, end)`` ISO-8601; a bare date covers the
         whole day, and a timestamp needs a time zone (``Z``).
 
+        Result: ``{number_matched, returned, truncated, items}``.
+        ``number_matched`` is the catalog's total match count, or null when the
+        catalog reports none (Planetary Computer, Copernicus). ``truncated``
+        is true when more items matched than ``limit`` allowed. Catalogs
+        return the newest items first, so a truncated result is missing the
+        oldest dates: do not count or summarize per period from a truncated
+        result. Use ``number_matched`` for the total, and raise ``limit`` (at
+        most 1,000; ``summary=true`` keeps that small) or search each period
+        separately for per-period counts. With no count, ``truncated`` is also
+        true when exactly ``limit`` items matched and the catalog offered
+        another page.
         Paging: the tool requests at most 100 items per page and follows the
         catalog's next links until ``limit`` items are collected (default 100,
         at most 1,000) or the catalog has no more matches. A next link to
         another scheme, host or port, or more than ``ceil(limit / 100) + 2``
-        pages, is an ``upstream`` error, never a truncated result.
+        pages, is an ``upstream`` error, never a partial result.
 
         Filters and order:
 
@@ -294,7 +304,7 @@ class GeoStacServer(BaseGeoServer):
           error naming the credential, with no partial data (Requirement 7.8).
         """
         try:
-            return await stac_search(
+            return await stac_search_result(
                 bbox=bbox,
                 datetime_range=datetime_range,
                 collections=collections,
@@ -330,7 +340,13 @@ class GeoStacServer(BaseGeoServer):
         items per request) up to ``limit`` (default 100, at most 1,000; each
         full item is about 21 KB), **round-robin merges** the
         matches (one per catalog in turn) up to ``limit``, and returns a
-        :class:`~geo_stac.search.StacSearchResult` with per-source provenance.
+        :class:`~geo_stac.search.StacSearchResult` with per-source provenance:
+        ``{returned, truncated, partial, sources, items}``. ``truncated`` is
+        true when more matches exist than were returned, because the merge
+        stopped at ``limit`` or a catalog's own search did; each source
+        reports its ``count`` in the merge, its ``number_matched`` (null when
+        the catalog reports none) and its own ``truncated``. Do not count per
+        period from a truncated result; raise ``limit`` or narrow the search.
         ``dedupe`` controls cross-catalog de-duplication: ``"scene"`` (default)
         collapses the same physical scene published by multiple catalogs under
         different ids into one item (by acquisition instant + MGRS tile), while

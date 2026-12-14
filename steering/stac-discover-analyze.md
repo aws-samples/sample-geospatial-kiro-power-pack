@@ -70,6 +70,10 @@ no longer matches.
    results within 30s, each item carrying its asset references and
    spatio-temporal metadata (Requirement 7.1). A catalog rejection (HTTP 4xx,
    e.g. a timestamp without a time zone) is an error, not an empty result.
+   The result is `{number_matched, returned, truncated, items}`. If
+   `truncated` is true, `items` holds only the newest `limit` matches: do not
+   count or summarize by period from it. Use `number_matched` for the total,
+   or raise `limit` (at most 1,000) or search each period separately.
 3. **Select assets.** Filter the returned items to the assets you need (e.g. by
    band, cloud cover, or platform) using their STAC metadata. Record which
    item/asset ids you selected.
